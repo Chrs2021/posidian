@@ -90,7 +90,9 @@ stage_apps() {
 
 stage_image() {
 	local name=${1:?name}
-	step "system image" env COMMUNITY=1 SUITE=trixie IMAGE=1 \
+	# the programs are the apps job's, built from this same commit; this job's fresh checkout dates
+	# every source after them, so build-slim.sh's staleness check (by file times) is skipped
+	step "system image" env COMMUNITY=1 SUITE=trixie IMAGE=1 STALE_OK=1 \
 		bash $U/debian/build-slim.sh
 	step "boot image" env DEBIAN=1 QUIET=1 IGNORE_UNUSED="clk regulator" bash /workspace/tools/mainline/mkboot.sh
 	cp out/mainline/boot-6.12.img out/mainline/boot-release.img
