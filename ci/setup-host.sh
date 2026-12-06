@@ -70,6 +70,12 @@ if [ "${KERNEL:-0}" = 1 ]; then
 	d=$(git -C "$K" log -1 --format=%cI)
 	git -C "$S" -c user.name=titanpocket -c user.email=titanpocket@localhost \
 		-c commit.gpgsign=false am -q --committer-date-is-author-date "$K"/kernel-6.12/patches/*.patch
+	# the release named as on the Mac (6.12.118-titanpocket, the image's KV): with git in the tree,
+	# CONFIG_LOCALVERSION_AUTO would add the patches' count and commit unless HEAD is at the
+	# version's annotated tag, so the local tag moves onto the patched commit (the Mac's tree has
+	# no git the container can see, so its kernel gets no suffix either)
+	git -C "$S" -c user.name=titanpocket -c user.email=titanpocket@localhost \
+		tag -f -a v6.12.118 -m "v6.12.118 with the port's patches" > /dev/null
 	git -C "$S" log --oneline -1
 	echo "kernel repository at $(git -C "$K" rev-parse --short HEAD) ($d)"
 fi
