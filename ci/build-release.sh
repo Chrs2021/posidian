@@ -67,6 +67,8 @@ stage_apps() {
 	# one target directory for each of the two ways the crates link (target/: the system's
 	# linker, target13/: Rust's lld), shared by all of them, so their dependencies (GTK's
 	# bindings above all) build once
+	# Waydroid's libraries first: titan-waydroid builds against its libgbinder
+	try "Waydroid" bash $U/debian/build-waydroid.sh
 	mkdir -p /workspace/cargo-target/12 /workspace/cargo-target/13
 	for a in "${APPS[@]}"; do
 		[ -f "$U/$a/build.sh" ] || { echo "no $a/build.sh" >&2; exit 1; }
@@ -76,7 +78,6 @@ stage_apps() {
 		try "$a" bash "$U/$a/build.sh"
 		df -h / | tail -1
 	done
-	try "Waydroid" bash $U/debian/build-waydroid.sh
 	try "Android framework for the overlay" bash "$CI/waydroid-framework.sh"
 	try "Waydroid radio overlay" bash $U/titan-waydroid/build-rro.sh
 	try "branding" bash $U/debian/branding/render.sh

@@ -17,7 +17,11 @@ if [ ! -f "$O/framework-res.apk" ]; then
 	read -r url sum name < <(python3 -c 'import json,sys; r=json.loads(sys.argv[1])["response"][0]; print(r["url"], r["id"].lower(), r["filename"])' "$j")
 	echo "system image: $name"
 	T=$(mktemp -d /workspace/out/waydroid-sys.XXXX)
-	curl -fsSL -o "$T/system.zip" "$url"
+	# about 1 GB: a stalled or dropped transfer resumes where it stopped
+	for i in 1 2 3 4 5 6; do
+		curl -fsSL --retry 3 --speed-limit 50000 --speed-time 60 -C - -o "$T/system.zip" "$url" && break
+		echo "download stopped (try $i), resuming"; sleep 15
+	done
 	echo "$sum  $T/system.zip" | sha256sum -c --quiet
 	(cd "$T" && python3 -c 'import zipfile; zipfile.ZipFile("system.zip").extract("system.img")')
 	rm -f "$T/system.zip"

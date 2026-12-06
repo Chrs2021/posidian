@@ -38,11 +38,16 @@ if [ ! -x "$HOME/.cargo/bin/cargo" ]; then
 fi
 . "$HOME/.cargo/env"
 rustc --version
+# the static programs (titan-brightness, titan-nfc, ...) are musl builds
+rustup target add aarch64-unknown-linux-musl
 
 install -m 755 "$CI/container" /usr/local/bin/container
 
 mkdir -p /workspace/out /workspace/tools /workspace/kernel_vol_mnt/mainline
 ln -sfn "$U" /workspace/userspace
+# out/ beside the checkout too: cargo resolves a crate's "../../out/..." paths (titan-comp's
+# patched Smithay) from the checkout's real path, not /workspace/userspace
+ln -sfn /workspace/out "$(dirname "$U")/out"
 ln -sfn "$U/docs" /workspace/docs
 for d in "$U"/tools/*/; do ln -sfn "$d" "/workspace/tools/$(basename "$d")"; done
 ln -sfn "$K/kernel-6.12/tools" /workspace/tools/mainline
