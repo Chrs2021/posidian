@@ -23,7 +23,7 @@ CMDLINE=$(strings -n 8 "$BOOT" | grep -m1 'bootopt=' || true)   # (grep -m1 ends
 [ "$(tail -c 64 "$RESCUE" | head -c 4)" = AVBf ] || { echo "$RESCUE has no AVB footer" >&2; exit 1; }
 RCMD=$(strings -n 8 "$RESCUE" | grep -m1 'bootopt=' || true)
 [[ " $RCMD " != *" titan.root "* ]] || { echo "$RESCUE boots Debian (titan.root): not a rescue image" >&2; exit 1; }
-file "$MKFS" | grep -q 'ARM aarch64.*statically linked' || { echo "$MKFS isn't a static arm64 program" >&2; exit 1; }
+file -L "$MKFS" | grep -q 'ARM aarch64.*statically linked' || { echo "$MKFS isn't a static arm64 program" >&2; exit 1; }
 mkdir -p "$OUT"
 cp "$BOOT" "$OUT/boot.img"
 cp "$RESCUE" "$OUT/rescue.img"
