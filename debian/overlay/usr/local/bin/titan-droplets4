@@ -1,0 +1,159 @@
+#!/usr/bin/python3
+"""
+titan-droplets4: the "Droplet buttons" design board in GTK 4, the droplets
+drawn by titan_water4's GPU shader. Poke a droplet: press the middle to push
+it down, the edge to dent it; drag and let go. Until the first touch it pokes
+them itself, as the board's demo does.
+
+Move the phone and the drops slosh and jiggle; tilt it and their light and
+the view through them follow. TITAN_WATER_SLOSH scales the motion (1.0) and
+TITAN_WATER_DEADZONE (m/s^2, 0.6) is the motion ignored, so a resting or
+shaky hand doesn't make them shiver.
+
+TITAN_WATER_STATS=1 prints the frame rate and the CPU used, every 2 s;
+TITAN_WATER_DEMO=always keeps the demo poking after a touch (for measuring).
+"""
+import os
+import sys
+
+os.environ.setdefault("GTK_A11Y", "none")
+import gi  # noqa: E402
+
+gi.require_version("Gtk", "4.0")
+from gi.repository import GLib, Gtk  # noqa: E402
+
+import titan_water4 as water  # noqa: E402
+
+ICONS = [
+    ("Camera", "M4 8h3l2-3h6l2 3h3v11H4zM15.5 13a3.5 3.5 0 1 1-7 0a3.5 3.5 0 0 1 7 0z"),
+    ("Photos", "M3 7a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2v10a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2zM4 18l5-5 4 4 3-3 4 4"),
+    ("Radio", "M3 10a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2zM7 8l10-5M15 12.5h3M15 15.5h3"),
+    ("Muse", "M4 5h16v11H9l-5 4z"),
+    ("Web", "M21 12a9 9 0 1 1-18 0a9 9 0 0 1 18 0zM3 12h18M12 3c3 3 3 15 0 18M12 3c-3 3-3 15 0 18"),
+    ("Settings", "M15 12a3 3 0 1 1-6 0a3 3 0 0 1 6 0zM12 3v3M12 18v3M3 12h3M18 12h3M5.6 5.6l2.1 2.1"
+                 "M16.3 16.3l2.1 2.1M5.6 18.4l2.1-2.1M16.3 7.7l2.1-2.1"),
+]
+
+CSS = b"""
+window { background: none; font-family: "Atkinson Hyperlegible"; color: #FFFFFF; }
+.title { font-size: 30px; font-weight: 700; text-shadow: 0 1px 2px rgba(0,0,0,0.4); }
+.subtitle { font-size: 17px; opacity: 0.92; text-shadow: 0 1px 2px rgba(0,0,0,0.4); }
+.name { font-size: 18px; font-weight: 700; text-shadow: 0 1px 2px rgba(0,0,0,0.4); }
+.pill { font-size: 15px; font-weight: 700; padding: 8px 18px; border-radius: 26px;
+        background: rgba(255,255,255,0.16); border: 1px solid rgba(255,255,255,0.4);
+        box-shadow: inset 0 1px 0 rgba(255,255,255,0.6), 0 10px 26px rgba(0,0,0,0.25); }
+"""
+
+
+def build(app):
+    win = Gtk.ApplicationWindow(application=app, title="Droplets")
+    win.set_decorated(False)
+    css = Gtk.CssProvider()
+    css.load_from_data(CSS)
+    Gtk.StyleContext.add_provider_for_display(win.get_display(), css,
+                                              Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION)
+    wall = water.aurora_texture(720, 720)
+    over = Gtk.Overlay()
+    over.set_child(water.Wallpaper(wall))
+    win.set_child(over)
+
+    col = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
+    col.set_margin_top(24)
+    over.add_overlay(col)
+    for text, cls in (("Poke a droplet", "title"),
+                      ("Press the middle to push it down, the edge to dent it; drag and let go",
+                       "subtitle")):
+        lab = Gtk.Label(label=text)
+        lab.add_css_class(cls)
+        lab.set_wrap(True)
+        lab.set_justify(Gtk.Justification.CENTER)
+        lab.set_margin_start(24)
+        lab.set_margin_end(24)
+        col.append(lab)
+
+    grid = Gtk.Grid(column_homogeneous=True, row_spacing=26)
+    grid.set_margin_top(40)
+    grid.set_margin_start(45)
+    grid.set_margin_end(45)
+    col.append(grid)
+    droplets = []
+    pill = Gtk.Label(label="Demo: poking droplets at random")
+    for i, (name, d) in enumerate(ICONS):
+        cell = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
+        cell.set_halign(Gtk.Align.CENTER)
+        drop = water.Droplet(d)
+        drop.set_backdrop(wall, win)
+        drop.connect("clicked", lambda w, n=name: pill.set_label("Tapped " + n))
+        droplets.append(drop)
+        cell.append(drop)
+        lab = Gtk.Label(label=name)
+        lab.add_css_class("name")
+        cell.append(lab)
+        grid.attach(cell, i % 3, i // 3, 1, 1)
+
+    pill.add_css_class("pill")
+    pill.set_halign(Gtk.Align.CENTER)
+    pill.set_valign(Gtk.Align.END)
+    pill.set_margin_bottom(20)
+    over.add_overlay(pill)
+
+    # the phone's motion: the drops slosh and jiggle, and tilting swings
+    # their light and shifts the view through them (only while active)
+    slosh = water.Slosh(gain=float(os.environ.get("TITAN_WATER_SLOSH", "1.0")),
+                        deadzone=float(os.environ.get("TITAN_WATER_DEADZONE", "0.6")))
+    for d in droplets:
+        slosh.attach(d)
+    win.connect("notify::is-active",
+                lambda w, p: slosh.start() if w.is_active() else slosh.stop())
+    win.connect("close-request", lambda w: slosh.stop() or False)
+
+    demo = {"id": water.demo_poker(droplets)}
+
+    def stop_demo(*a):
+        if os.environ.get("TITAN_WATER_DEMO") == "always":
+            return          # measuring: a touch mustn't change the load
+        if demo["id"]:
+            GLib.source_remove(demo["id"])
+            demo["id"] = 0
+            pill.set_label("Your turn: poke and drag")
+    touch = Gtk.GestureClick()
+    touch.set_propagation_phase(Gtk.PropagationPhase.CAPTURE)
+    touch.connect("pressed", stop_demo)
+    win.add_controller(touch)
+
+    keys = Gtk.EventControllerKey()
+
+    def on_key(ctl, keyval, code, state):
+        name = Gdk_keyval_name(keyval)
+        if name in ("Escape", "XF86Back"):
+            win.close()
+        elif name in ("space", "Return"):
+            droplets[0].splash()
+        return False
+    keys.connect("key-pressed", on_key)
+    win.add_controller(keys)
+
+    water.debug(win, over)
+    # maximize once mapped: Weston's first configure of a window maximized
+    # before it has an output says 0 x 0, and GTK 4's 200 x 200 default then
+    # fails its geometry check ("does not match the configured maximized
+    # state"), a protocol error that kills the app
+    win.set_default_size(720, 688)
+    win.connect("map", lambda w: GLib.idle_add(lambda: w.maximize() or False))
+    win.present()
+
+
+def Gdk_keyval_name(keyval):
+    from gi.repository import Gdk
+    return Gdk.keyval_name(keyval) or ""
+
+
+def main():
+    water.use_big_cores()           # GTK's main thread renders: on the A73s
+    app = Gtk.Application(application_id="org.titanpocket.droplets4")
+    app.connect("activate", build)
+    return app.run([])
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -1,0 +1,148 @@
+#!/usr/bin/python3
+"""
+titan-timezone: touch-friendly time zone picker for the Titan Pocket (GTK 4, titan_ui4).
+
+Sets /etc/localtime (symlink into /usr/share/zoneinfo) and /etc/timezone,
+like `timedatectl set-timezone` but without needing systemd-timedated on
+D-Bus. The Weston panel clock notices the change by itself.
+"""
+import datetime
+import os
+import sys
+import zoneinfo
+
+import titan_ui4 as ui
+import titan_water4 as water
+from gi.repository import GLib, Gtk
+
+ZONEINFO = "/usr/share/zoneinfo"
+REGIONS = ("Africa", "America", "Antarctica", "Arctic", "Asia", "Atlantic",
+           "Australia", "Europe", "Indian", "Pacific")
+
+CSS = """
+.city { font-size: 24px; }
+.detail { font-size: 17px; color: rgba(255, 255, 255, 0.78); }
+.offset { font-size: 20px; font-family: monospace; color: rgba(255, 255, 255, 0.78); }
+entry { min-height: 56px; font-size: 22px; }
+list row { min-height: 72px; padding: 0 16px; }
+.current { color: #7BE07B; }
+"""
+
+
+def current_zone():
+    try:
+        target = os.readlink("/etc/localtime")
+    except OSError:
+        return "Etc/UTC"
+    marker = "zoneinfo/"
+    return target.split(marker, 1)[1] if marker in target else target
+
+
+def all_zones():
+    zones = [z for z in zoneinfo.available_timezones() if z.split("/")[0] in REGIONS]
+    zones.append("UTC")
+    return sorted(zones)
+
+
+def offset_text(zone, now):
+    off = now.astimezone(zoneinfo.ZoneInfo(zone)).utcoffset() or datetime.timedelta()
+    minutes = int(off.total_seconds() // 60)
+    sign = "+" if minutes >= 0 else "−"
+    minutes = abs(minutes)
+    return "UTC%s%d%s" % (sign, minutes // 60, ":%02d" % (minutes % 60) if minutes % 60 else "")
+
+
+def set_zone(zone):
+    path = os.path.join(ZONEINFO, zone if zone != "UTC" else "Etc/UTC")
+    if not os.path.isfile(path):
+        raise OSError("unknown time zone %s" % zone)
+    tmp = "/etc/.localtime.titan"
+    try:
+        os.unlink(tmp)
+    except FileNotFoundError:
+        pass
+    os.symlink(path, tmp)
+    os.replace(tmp, "/etc/localtime")  # atomic
+    with open("/etc/.timezone.titan", "w") as f:
+        f.write(zone + "\n")
+    os.replace("/etc/.timezone.titan", "/etc/timezone")
+
+
+class TimezoneApp(ui.AppWindow):
+    def __init__(self, app):
+        # the zone and the time are the header's subtitle
+        super().__init__(app, "Time zone", " ")
+        ui.add_css(self.get_display(), CSS)
+
+        self.search = Gtk.SearchEntry(placeholder_text="Search city or region")
+        self.search.connect("search-changed", lambda e: self.listbox.invalidate_filter())
+        self.body.append(self.search)
+
+        self.listbox = Gtk.ListBox(selection_mode=Gtk.SelectionMode.NONE)
+        self.listbox.set_activate_on_single_click(True)
+        self.listbox.set_filter_func(self.filter_row)
+        self.listbox.connect("row-activated", self.on_row)
+        p = water.panel((4, 0, 4, 0))
+        p.set_margin_bottom(14)
+        p.inner.append(self.listbox)
+        self.body.append(ui.scroll(p))
+
+        now = datetime.datetime.now(datetime.timezone.utc)
+        self.current = current_zone()
+        self.rows = []
+        for zone in all_zones():
+            row = self.make_row(zone, now)
+            self.rows.append(row)
+            self.listbox.append(row)
+        self.update_status()
+        GLib.timeout_add_seconds(15, self.update_status)
+        self.search.grab_focus()
+
+    def make_row(self, zone, now):
+        parts = zone.split("/")
+        city = parts[-1].replace("_", " ")
+        region = " / ".join(p.replace("_", " ") for p in parts[:-1]) or "Coordinated Universal Time"
+        row = Gtk.ListBoxRow()
+        row.zone = zone
+        row.key = zone.lower().replace("_", " ")
+        hb = Gtk.Box(spacing=12)
+        vb = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, valign=Gtk.Align.CENTER)
+        vb.set_hexpand(True)
+        name = ui.label(city, "city", ellipsize=True)
+        vb.append(name)
+        vb.append(ui.label(region, "detail", ellipsize=True))
+        hb.append(vb)
+        hb.append(ui.label(offset_text(zone, now), "offset"))
+        row.name_label = name
+        row.set_child(hb)
+        if zone == self.current:
+            name.add_css_class("current")
+        return row
+
+    def filter_row(self, row):
+        text = self.search.get_text().strip().lower()
+        return not text or all(word in row.key for word in text.split())
+
+    def update_status(self):
+        now = datetime.datetime.now(zoneinfo.ZoneInfo(self.current if self.current != "UTC" else "Etc/UTC"))
+        self.header.set_subtitle("%s  ·  %s" % (self.current.replace("_", " "),
+                                                now.strftime("%a %d %b, %H:%M")))
+        return True
+
+    def on_row(self, listbox, row):
+        try:
+            set_zone(row.zone)
+        except OSError as e:
+            self.header.set_subtitle(str(e))
+            return
+        for r in self.rows:
+            (r.name_label.add_css_class if r.zone == row.zone
+             else r.name_label.remove_css_class)("current")
+        self.current = row.zone
+        self.update_status()
+
+
+if __name__ == "__main__":
+    if os.geteuid() != 0:
+        print("titan-timezone: needs root to change /etc/localtime", file=sys.stderr)
+    sys.exit(ui.run("org.titanpocket.timezone", TimezoneApp, lock="titan-timezone"))

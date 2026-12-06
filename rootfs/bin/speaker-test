@@ -1,0 +1,29 @@
+#!/bin/sh
+# Play a quiet test tone through the FS1860 speaker amp using the same
+# steps as MediaTek's Android HAL:
+#   1. I2S0 "side gen" clocks + smart-amp pin mux at the stream rate
+#   2. hold the hostless Speaker_PLayback link open (powers the amp)
+#   3. play PCM on I2S0DL1_PLayback (DL1 -> I2S3 to the amp)
+# Usage: speaker-test [wav] [amp-volume 0-255, default 160]
+WAV=${1:-/usr/share/sounds/tone-440-48k.wav}
+VOL=${2:-160}
+CARD=0
+SPK_DEV=30
+PLAY_DEV=7
+
+tinymix -D $CARD set "Speaker Amp Volume" "$VOL"
+tinymix -D $CARD set "Audio_i2s0_SideGen_Switch" On48000
+
+# Holding the hostless codec link open keeps the amp powered
+spk-hold $CARD $SPK_DEV 48000 &
+HOLD=$!
+sleep 1
+
+# >8 KB buffer: the DL1 driver then uses DRAM; its 8 KB SRAM path garbles
+tinyplay "$WAV" -D $CARD -d $PLAY_DEV -p 2048 -n 4
+STATUS=$?
+
+kill $HOLD
+wait $HOLD
+tinymix -D $CARD set "Audio_i2s0_SideGen_Switch" Off
+exit $STATUS

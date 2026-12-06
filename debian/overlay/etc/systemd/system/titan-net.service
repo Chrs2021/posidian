@@ -1,0 +1,13 @@
+[Unit]
+Description=Radio switches and cellular fallback (titan-net)
+# not after titan-wifi or network.target (which titan-wifi is before): the modem needn't wait for
+# Wi-Fi's chip bring-up, so the daemon starts it first; it needs networkd and resolved running
+After=systemd-networkd.service systemd-resolved.service ModemManager.service
+
+[Service]
+ExecStart=/usr/local/bin/titan-net daemon
+Restart=always
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target

@@ -1,0 +1,13 @@
+[Unit]
+Description=Incoming calls: start the phone app (titan-dialer)
+After=ModemManager.service titan-desktop.service
+
+[Service]
+# shared state (/var/lib/titan-*): writable by the titan group too (docs/desktop.md, "The session user")
+UMask=0002
+ExecStart=/usr/local/sbin/titan-call-watch
+Restart=always
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target

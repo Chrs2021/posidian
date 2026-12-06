@@ -1,0 +1,11 @@
+[Unit]
+Description=Sensor server: one owner of the SCP hub's sensors, any number of readers
+Before=titan-desktop.service
+
+[Service]
+ExecStart=/usr/local/sbin/titan-sensord
+Restart=always
+RestartSec=1
+
+[Install]
+WantedBy=multi-user.target

@@ -1,0 +1,13 @@
+#!/bin/bash
+# Stand-in for Apple's `container` command on a release build machine (ci/README.md). The build
+# scripts hand their work to the Mac's build container with
+#   container exec [-i] titan_build_ubuntu CMD [ARGS...]
+# A release build machine is that container (Ubuntu 20.04, arm64, the same packages), so CMD runs
+# here, directly.
+set -e
+[ "${1:-}" = exec ] || { echo "ci/container: only 'exec' is provided here" >&2; exit 1; }
+shift
+while [ "${1#-}" != "${1:-}" ]; do shift; done   # -i, -t
+[ "${1:-}" = titan_build_ubuntu ] || { echo "ci/container: unknown container '${1:-}'" >&2; exit 1; }
+shift
+exec "$@"

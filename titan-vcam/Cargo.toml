@@ -1,0 +1,18 @@
+[package]
+name = "titan-vcam"
+version = "0.1.0"
+edition = "2021"
+description = "Feeds titan_vcam's MJPEG camera nodes (Android in Waydroid) from the phone's cameras"
+license = "GPL-2.0-or-later"
+
+[dependencies]
+gst = { package = "gstreamer", version = "0.23", features = ["v1_22"] }
+gst-app = { package = "gstreamer-app", version = "0.23", features = ["v1_22"] }
+libc = "0.2"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 4
+panic = "abort"
+strip = true

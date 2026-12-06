@@ -1,0 +1,17 @@
+# USB gadget network to the host computer (gadget is set up by the initramfs).
+# Management only: no default route and no DNS through it, so internet traffic
+# always prefers Wi-Fi (30-wlan0.network).
+[Match]
+Name=usb0
+
+[Network]
+Address=172.16.42.1/24
+DHCPServer=yes
+IPv6AcceptRA=no
+DNSDefaultRoute=no
+
+[DHCPServer]
+PoolOffset=2
+PoolSize=1
+EmitDNS=no
+EmitRouter=no

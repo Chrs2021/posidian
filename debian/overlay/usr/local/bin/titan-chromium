@@ -1,0 +1,93 @@
+#!/bin/sh
+# Start Chromium in the Weston session as the unprivileged "browser" user.
+#
+# The session runs as root, and Chromium refuses to run as root unless its
+# sandbox is turned off; a web browser should never run as root without one.
+# So: the browser user (no password, member of video+render for the GPU) gets
+# access to just the Wayland socket (through ACLs) and the session's
+# PipeWire-Pulse socket (audio, bind-mounted into /run/titan-browser-pulse),
+# its own XDG_RUNTIME_DIR, and runs Chromium natively
+# on Wayland, maximized, with Chromium's touch UI (larger tabs and toolbar
+# buttons; it draws its own title bar). This kernel has no user namespaces,
+# so Chromium uses its setuid sandbox (package chromium-sandbox).
+#
+# The Titan Pocket's look: Chromium draws its own window, not with GTK, so
+# the design comes in as a Chromium theme (an unpacked extension of images
+# and colours, /usr/local/share/titan/chromium-theme): the Aurora wallpaper
+# behind the tabs and the new tab page, glassy blue toolbars.
+#
+# In the session user's own session (not root; docs/desktop.md, "The session user") none of
+# that is needed: Chromium runs as that user, with its runtime directory and PipeWire.
+set -e
+U=browser
+if [ "$(id -u)" != 0 ]; then
+	U=$(id -un)
+elif ! id -u "$U" >/dev/null 2>&1; then
+	echo "titan-chromium: user $U missing (see docs/desktop.md)" >&2
+	exit 1
+fi
+: "${XDG_RUNTIME_DIR:?not in a Wayland session}"
+case "${WAYLAND_DISPLAY:-wayland-0}" in
+	/*) sock=$WAYLAND_DISPLAY ;;
+	*) sock=$XDG_RUNTIME_DIR/${WAYLAND_DISPLAY:-wayland-0} ;;
+esac
+
+uid=$(id -u "$U")
+home=$(getent passwd "$U" | cut -d: -f6)
+rt=/run/user/$uid
+pulse=/run/titan-browser-pulse
+if [ "$(id -u)" = 0 ]; then
+	install -d -m 700 -o "$U" -g "$U" "$rt"
+	# traverse the session's runtime dir, connect to the compositor socket
+	setfacl -m "u:$U:x" "$XDG_RUNTIME_DIR"
+	setfacl -m "u:$U:rw" "$sock"
+	# audio: the session's PipeWire, through its PulseAudio socket, bind-mounted into a
+	# directory only root and the browser user can enter. An ACL on $XDG_RUNTIME_DIR/pulse
+	# doesn't last: every libpulse client run as root (pactl from the volume keys, the Sound
+	# app) chmods that directory back to 0700 (pa_make_secure_dir), which empties the ACL
+	# mask, and Chromium's next audio stream can't connect. Remounted when pipewire-pulse has
+	# made a new socket (titan-music-player shares the mount).
+	src=$XDG_RUNTIME_DIR/pulse/native
+	if [ -S "$src" ]; then
+		install -d -m 750 -o root -g "$U" "$pulse"
+		if [ "$(stat -c %i "$src")" != "$(stat -c %i "$pulse/native" 2>/dev/null)" ]; then
+			while findmnt -rn "$pulse/native" >/dev/null 2>&1; do umount "$pulse/native"; done
+			[ -e "$pulse/native" ] || : >"$pulse/native"
+			mount --bind "$src" "$pulse/native"
+		fi
+	fi
+fi
+
+# the look: a copy of the theme the browser user owns (Chromium writes its
+# cache, "Cached Theme.pak", into an unpacked theme's directory), refreshed
+# when the system copy is newer. Not loaded with TITAN_CHROMIUM_THEME=0 (titan-web's kiosk
+# Chromium: there "Installed theme" would show as a bar over the page)
+theme=$home/.titan/chromium-theme
+load_theme=1
+[ "${TITAN_CHROMIUM_THEME:-1}" = 0 ] && load_theme=
+install -d "$home/.titan" "$theme"
+cp -ru --preserve=timestamps /usr/local/share/titan/chromium-theme/. "$theme/"
+[ "$(id -u)" = 0 ] && chown -R "$U:$U" "$home/.titan" "$theme"
+
+# PAN_MESA_DEBUG=noafbc: with Mesa 22.3's Panfrost on the Mali-G72, Chromium's window
+# flickers in GPU compositing when its frames use AFBC compression.
+# --enable-wayland-ime --wayland-text-input-version=3: text fields use the input method
+# (titan-ime: word prediction, the Sym bar) through text-input-v3.
+# --disable-gpu-compositing: even without AFBC, GPU compositing hands the compositor stale frames
+# (its buffers' contents change only every ~4.5 s while it commits them at the page's rate;
+# measured 2026-11-16, docs/desktop.md "Chromium"); software compositing draws every frame
+if [ "$(id -u)" = 0 ]; then
+	launch() {
+		exec runuser -u "$U" -- env -i \
+			HOME="$home" USER="$U" LOGNAME="$U" PATH=/usr/bin:/bin \
+			LANG="${LANG:-C.UTF-8}" XDG_RUNTIME_DIR="$rt" WAYLAND_DISPLAY="$sock" \
+			PULSE_SERVER="unix:$pulse/native" PAN_MESA_DEBUG=noafbc "$@"
+	}
+else
+	launch() { exec env PAN_MESA_DEBUG=noafbc "$@"; }
+fi
+launch \
+	chromium --ozone-platform=wayland --password-store=basic \
+	--no-default-browser-check --top-chrome-touch-ui=enabled --start-maximized --disable-gpu-compositing \
+	--enable-wayland-ime --wayland-text-input-version=3 \
+	${load_theme:+--load-extension="$theme"} "$@"

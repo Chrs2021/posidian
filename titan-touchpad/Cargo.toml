@@ -1,0 +1,30 @@
+[package]
+name = "titan-touchpad"
+version = "0.1.0"
+edition = "2024"
+description = "The Titan Pocket's keyboard touchpad: titan-touchpad (a live heat map of touches, on titan-ui) and titan-padguard (re-baselines the controller when it reports phantom touches)"
+license = "GPL-2.0-or-later"
+publish = false
+
+[lib]
+name = "titan_touchpad"
+path = "src/lib.rs"
+
+[[bin]]
+name = "titan-touchpad"
+path = "src/main.rs"
+
+[[bin]]
+name = "titan-padguard"
+path = "src/bin/titan-padguard.rs"
+
+[dependencies]
+gtk = { package = "gtk4", version = "0.9", features = ["v4_8"] }
+titan-pad = { path = "../titan-pad" }
+titan-ui = { path = "../titan-ui" }
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 4
+strip = true

@@ -1,0 +1,185 @@
+#!/usr/bin/python3
+"""
+titan-power-menu: the power menu for the Titan Pocket (GTK 4, titan_ui4).
+
+titan-powerkey starts it in the Weston session when the power key is held
+3 s while the screen is on and the session unlocked. Power off and Restart
+ask first; Suspend does what a short press does (titan-powerkey's FIFO);
+Lock shows the lock screen with the screen left on (the compositor's lock
+request); Cancel, Back or Esc close it. On the keyboard the arrows and Tab
+move between the buttons (in the question too), Return or Space presses
+one, and the first letters (P, R, S, L) pick an action; in a question the
+same letter again says yes. It closes by itself when the screen goes off or
+the session locks.
+
+--dry-run (or the file /run/titan/power-menu.dry-run) only logs what Power
+off and Restart would run, for testing.
+"""
+import os
+import subprocess
+import sys
+import syslog
+
+import titan_ui4 as ui
+from gi.repository import Gdk, GLib, Gtk
+
+POWERKEY_CTL = "/run/titan-powerkey.ctl"     # "off": screen off + suspend
+LOCK_REQUEST = "/run/titan/lock.request"     # the compositor locks, deletes it
+LOCKED_FLAG = "/run/titan/locked"            # the lock screen is up
+SCREEN_OFF_FLAG = "/run/titan/screen.off"
+DRY_RUN = "--dry-run" in sys.argv[1:] or os.path.exists("/run/titan/power-menu.dry-run")
+
+# 24-unit stroke icons, as titan_ui4.ICONS
+POWER = "M12 3.5v8M7.2 6.3a7.5 7.5 0 1 0 9.6 0"
+MOON = "M19.5 14.5A8 8 0 0 1 9.5 4.5a8 8 0 1 0 10 10z"
+
+CSS = """
+.hint { font-size: 16px; color: rgba(255, 255, 255, 0.78); }
+"""
+
+
+def log(msg):
+    syslog.syslog(syslog.LOG_INFO, msg)
+
+
+class PowerMenu(ui.AppWindow):
+    def __init__(self, app):
+        super().__init__(app, "Power", "Dry run" if DRY_RUN else None)
+        ui.add_css(self.get_display(), CSS)
+        self.busy = False
+
+        col = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=12)
+        col.set_valign(Gtk.Align.CENTER)
+        col.set_vexpand(True)
+        col.set_margin_bottom(24)
+        self.buttons = []
+        self.keys = {}
+        self.asking = None          # the letter of the question open
+        for key, text, icon, kind, do in (
+                ("p", "Power off", POWER, "destructive", self.ask_power_off),
+                ("r", "Restart", ui.ICONS["refresh"], "", self.ask_restart),
+                ("s", "Suspend", MOON, "", self.suspend),
+                ("l", "Lock", ui.ICONS["lock"], "", self.lock),
+                (None, "Cancel", ui.ICONS["close"], "", self.close)):
+            b = ui.GlassButton(text, icon=icon, kind=kind, height=72, size=21)
+            b.set_hexpand(True)
+            b.connect("clicked", lambda w, do=do: self.busy or do())
+            col.append(b)
+            self.buttons.append(b)
+            if key:
+                self.keys[key] = do
+        self.cancel = self.buttons[-1]
+        self.body.append(col)
+
+        keys = Gtk.EventControllerKey()
+        keys.set_propagation_phase(Gtk.PropagationPhase.CAPTURE)
+        keys.connect("key-pressed", self.on_menu_key)
+        self.add_controller(keys)
+        self.connect("map", lambda w: GLib.idle_add(lambda: self.cancel.grab_focus() and False))
+        GLib.timeout_add(500, self.watch)
+
+    def on_menu_key(self, ctl, keyval, code, state):
+        if self.busy:
+            return False
+        name = Gdk.keyval_name(keyval) or ""
+        dialog = getattr(self, "_dialog", None)
+        # the question's Cancel and yes, or the menu's buttons
+        buttons = self.glass_buttons(dialog) if dialog else self.buttons
+        step = {"Up": -1, "Left": -1, "ISO_Left_Tab": -1,
+                "Down": 1, "Right": 1, "Tab": 1}.get(name)
+        if step:
+            focus = self.get_focus()
+            i = buttons.index(focus) if focus in buttons else len(buttons) - 1
+            buttons[(i + step) % len(buttons)].grab_focus()
+            self.set_focus_visible(True)
+            return True
+        if dialog:
+            if name.lower() == self.asking:
+                buttons[-1].emit("clicked")     # the letter again: yes
+                return True
+            return False
+        do = self.keys.get(name.lower())
+        if do:
+            do()
+            return True
+        return False
+
+    def glass_buttons(self, widget):
+        """the GlassButtons in widget, in order"""
+        found = []
+        child = widget.get_first_child()
+        while child:
+            if isinstance(child, ui.GlassButton):
+                found.append(child)
+            else:
+                found += self.glass_buttons(child)
+            child = child.get_next_sibling()
+        return found
+
+    def watch(self):
+        """the screen went off or the session locked: nothing to choose"""
+        if not self.busy and (os.path.exists(SCREEN_OFF_FLAG) or os.path.exists(LOCKED_FLAG)):
+            self.close()
+            return False
+        return True
+
+    def ask_power_off(self):
+        self.asking = "p"
+        self.confirm("Power off?", "The phone switches off. Press the power key to start it "
+                     "again.", ok="Power off", on_ok=lambda: self.run("Powering off…",
+                                                                      "poweroff"))
+
+    def ask_restart(self):
+        self.asking = "r"
+        self.confirm("Restart?", "The phone restarts; the desktop is back in about half a "
+                     "minute.", ok="Restart", on_ok=lambda: self.run("Restarting…", "reboot"))
+
+    def run(self, text, verb):
+        cmd = ["systemctl", verb]
+        if DRY_RUN:
+            log("dry run: %s" % " ".join(cmd))
+            self.header.set_subtitle("Dry run: " + " ".join(cmd))
+            GLib.timeout_add(1500, lambda: self.close() and False)
+            return
+        log(" ".join(cmd))
+        self.busy = True
+        self.header.set_subtitle(text)
+        for b in self.buttons:
+            b.set_sensitive(False)
+        try:
+            subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                             start_new_session=True)
+        except OSError as e:
+            log("%s: %s" % (verb, e))
+            self.busy = False
+            self.header.set_subtitle(str(e))
+            for b in self.buttons:
+                b.set_sensitive(True)
+
+    def suspend(self):
+        log("suspend")
+        try:
+            fd = os.open(POWERKEY_CTL, os.O_WRONLY | os.O_NONBLOCK)
+            try:
+                os.write(fd, b"off\n")
+            finally:
+                os.close(fd)
+        except OSError as e:
+            log("%s: %s" % (POWERKEY_CTL, e))
+            self.header.set_subtitle("titan-powerkey isn't running")
+            return
+        self.close()
+
+    def lock(self):
+        log("lock")
+        try:
+            open(LOCK_REQUEST, "w").close()
+        except OSError as e:
+            log("%s: %s" % (LOCK_REQUEST, e))
+            return
+        self.close()
+
+
+if __name__ == "__main__":
+    syslog.openlog("titan-power-menu")
+    sys.exit(ui.run("org.titanpocket.power", PowerMenu, lock="titan-power-menu"))

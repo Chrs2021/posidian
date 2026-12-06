@@ -1,0 +1,13 @@
+[Unit]
+Description=IMS client for voice over LTE (docs/modem.md, "IMS")
+After=titan-modem.service
+BindsTo=titan-modem.service
+
+[Service]
+# shared state (/var/lib/titan-*): writable by the titan group too (docs/desktop.md, "The session user")
+UMask=0002
+ExecStart=/usr/local/sbin/titan-ims run
+Restart=on-failure
+# a carrier remembers failed registrations: leave time between tries
+RestartSec=120
+StandardOutput=journal

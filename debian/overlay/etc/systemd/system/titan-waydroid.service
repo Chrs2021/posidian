@@ -1,0 +1,11 @@
+[Unit]
+Description=Android's container daemon (titan-waydroid: Waydroid's LXC container, on /run/titan/waydroid.sock)
+After=local-fs.target network.target
+
+[Service]
+ExecStart=/usr/local/bin/titan-waydroid daemon
+Restart=on-failure
+RestartSec=2
+
+[Install]
+WantedBy=multi-user.target

@@ -1,0 +1,5 @@
+# gpsd reads the NMEA titan-gnss sends over UDP (see titan-gnss.service)
+START_DAEMON="true"
+USBAUTO="false"
+DEVICES="udp://127.0.0.1:10110"
+GPSD_OPTIONS="-n"

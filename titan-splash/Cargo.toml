@@ -1,0 +1,18 @@
+[package]
+name = "titan-splash"
+version = "0.1.0"
+edition = "2024"
+description = "The boot splash: pOSidian's logo, its water moving, on the framebuffer until the desktop takes the screen"
+license = "GPL-2.0-or-later"
+publish = false
+
+[dependencies]
+libc = "0.2"
+png = "0.17"
+serde_json = "1"
+
+[profile.release]
+opt-level = 3
+lto = true
+codegen-units = 1
+strip = true

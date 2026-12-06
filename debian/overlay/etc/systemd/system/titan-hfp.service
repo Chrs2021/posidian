@@ -1,0 +1,14 @@
+# SPDX-License-Identifier: GPL-2.0-or-later
+[Unit]
+Description=Bluetooth headsets for calls (HFP Audio Gateway, titan-hfp)
+After=bluetooth.service titan-ims.service
+BindsTo=bluetooth.service
+
+[Service]
+ExecStart=/usr/local/sbin/titan-hfp
+Restart=on-failure
+RestartSec=5
+StandardOutput=journal
+
+[Install]
+WantedBy=bluetooth.target

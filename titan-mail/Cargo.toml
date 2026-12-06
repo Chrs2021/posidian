@@ -1,0 +1,38 @@
+[package]
+name = "titan-mail"
+version = "0.1.0"
+edition = "2024"
+description = "Mail for the Titan Pocket: IMAP, POP3 and SMTP, Google accounts by OAuth 2.0 (XOAUTH2), on titan-ui; accounts from the Accounts app"
+license = "GPL-2.0-or-later"
+publish = false
+
+[lib]
+name = "titan_mail"
+path = "src/lib.rs"
+
+[[bin]]
+name = "titan-mail"
+path = "src/main.rs"
+
+[dependencies]
+gtk = { package = "gtk4", version = "0.9", features = ["v4_8"] }
+webkit6 = "0.4"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+ureq = { version = "2.12", default-features = false, features = ["tls", "json"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12", "logging"] }
+rustls-pki-types = { version = "1.10", features = ["std"] }
+webpki-roots = "0.26"
+mail-parser = "0.11"
+jiff = "0.2"
+sha2 = "0.10"
+base64 = "0.22"
+libc = "0.2"
+titan-ui = { path = "../titan-ui" }
+titan-account = { path = "../titan-account" }
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 4
+strip = true

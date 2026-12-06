@@ -1,0 +1,13 @@
+[Unit]
+Description=Power button: screen off and suspend to RAM
+After=systemd-logind.service
+
+[Service]
+# shared state (/var/lib/titan-*): writable by the titan group too (docs/desktop.md, "The session user")
+UMask=0002
+ExecStart=/usr/local/sbin/titan-powerkey
+Restart=always
+RestartSec=2
+
+[Install]
+WantedBy=multi-user.target

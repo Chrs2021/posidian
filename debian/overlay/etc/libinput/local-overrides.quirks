@@ -1,0 +1,16 @@
+# Titan Pocket: the built-in keyboard (AW9523 key matrix on I2C). Internal
+# keyboards are paired with the internal touchpad for disable-while-typing.
+[Titan Pocket keyboard]
+MatchName=aw9523-key
+AttrKeyboardIntegration=internal
+
+# Titan Pocket keyboard touchpad (Synaptics RMI4 under the keys). A normal
+# finger reports pressure ~190 of 255 (recorded: 10th pct 90, median 190),
+# so libinput's default palm threshold (130) discarded most touches as
+# palms. Turn pressure-based palm detection off and set touch begin/end
+# pressures from the recording.
+[Titan Pocket touchpad]
+MatchName=Synaptics 63022-001
+MatchUdevType=touchpad
+AttrPalmPressureThreshold=0
+AttrPressureRange=40:25

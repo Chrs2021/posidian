@@ -1,0 +1,10 @@
+[package]
+name = "titan-carrier"
+version = "0.1.0"
+edition = "2021"
+description = "What differs between carriers, by the SIM's MCC/MNC: APNs, the IMS home domain, XCAP servers, quirks"
+license = "GPL-2.0-or-later"
+publish = false
+
+[lib]
+path = "src/lib.rs"

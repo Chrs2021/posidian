@@ -1,0 +1,23 @@
+[package]
+name = "titan-dialer"
+version = "0.1.0"
+edition = "2021"
+description = "Phone for the Titan Pocket: keypad, recents, contacts (synced over CardDAV), calls (VoLTE through titan-ims, or ModemManager), USSD, proximity blanking"
+license = "GPL-2.0-or-later"
+
+[dependencies]
+titan-dnd = { path = "../titan-dnd" }
+gtk = { package = "gtk4", version = "0.9", features = ["v4_8"] }
+serde_json = "1"
+libc = "0.2"
+titan-sensord = { path = "../titan-sensord" }
+titan-ui = { path = "../titan-ui" }
+titan-contacts = { path = "../titan-contacts", default-features = false }
+titan-account = { path = "../titan-account" }
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 4
+panic = "abort"
+strip = true

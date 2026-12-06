@@ -1,0 +1,10 @@
+[package]
+name = "titan-pad"
+version = "0.1.0"
+edition = "2024"
+description = "The Titan Pocket's keyboard touchpad as evdev reports it (finding it, its frames of contacts) and its phantom touches; shared by titan-comp, titan-touchpad and titan-padguard"
+license = "GPL-2.0-or-later"
+publish = false
+
+[dependencies]
+libc = "0.2"

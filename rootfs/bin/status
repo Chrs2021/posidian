@@ -1,0 +1,17 @@
+#!/bin/sh
+# Print a summary of bring-up driver state
+echo "--- battery"
+for p in /sys/class/power_supply/*; do
+	[ -e "$p/capacity" ] || continue
+	echo "$(basename $p): $(cat $p/capacity 2>/dev/null)%" \
+	     "$(cat $p/voltage_now 2>/dev/null)uV" \
+	     "$(cat $p/current_now 2>/dev/null)uA" \
+	     "temp=$(cat $p/temp 2>/dev/null)"
+done
+echo "--- input devices"
+grep -h '^N:' /proc/bus/input/devices
+echo "--- sound cards"
+cat /proc/asound/cards 2>/dev/null
+echo "--- recent errors"
+dmesg | grep -iE 'error|fail|oz8806|aw9523' | tail -n 8
+

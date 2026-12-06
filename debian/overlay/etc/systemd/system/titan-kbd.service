@@ -1,0 +1,10 @@
+[Unit]
+Description=Keyboard backlight (lights the keys while typing)
+
+[Service]
+ExecStart=/usr/local/bin/titan-kbd daemon
+Restart=on-failure
+RestartSec=2
+
+[Install]
+WantedBy=multi-user.target

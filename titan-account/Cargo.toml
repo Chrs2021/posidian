@@ -1,0 +1,23 @@
+[package]
+name = "titan-account"
+version = "0.1.0"
+edition = "2024"
+description = "The Titan Pocket's shared accounts: the store the Accounts app keeps for Mail, Calendar and Notes, Google sign-in, CalDAV and iCalendar"
+license = "GPL-2.0-or-later"
+publish = false
+
+[lib]
+name = "titan_account"
+path = "src/lib.rs"
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+ureq = { version = "2.12", default-features = false, features = ["tls", "json"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12", "logging"] }
+rustls-pki-types = { version = "1.10", features = ["std"] }
+webpki-roots = "0.26"
+quick-xml = "0.37"
+jiff = "0.2"
+sha2 = "0.10"
+base64 = "0.22"

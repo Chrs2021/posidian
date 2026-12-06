@@ -1,0 +1,64 @@
+#!/bin/sh
+# Start Thunderbird in the Weston session as the unprivileged "thunderbird" user.
+#
+# As titan-chromium: the session runs as root, and a mail client (attachments,
+# remote content, a Gecko content process) should not run as root. The
+# thunderbird user (no password, member of video+render for the GPU) gets
+# access to just the Wayland socket and the session's PipeWire-Pulse socket
+# (notification sounds) through ACLs, its own XDG_RUNTIME_DIR, and runs
+# Debian's Thunderbird natively on Wayland.
+#
+# The pocket layout (one pane at a time, touch sizes, the Titan colours) is
+# system-wide: /usr/lib/thunderbird/titan-pocket.cfg, loaded by Thunderbird's
+# autoconfig (docs/desktop.md, "Mail: titan-thunderbird").
+#
+# In the session user's own session (not root; docs/desktop.md, "The session user") it runs as
+# that user, with a profile in its home.
+set -e
+U=thunderbird
+if [ "$(id -u)" != 0 ]; then
+	prof=$HOME/.thunderbird-titan
+	if [ ! -e "$prof/xulstore.json" ]; then
+		install -d -m 700 "$prof"
+		printf '%s\n' '{"chrome://messenger/content/messenger.xhtml":{"messengerWindow":{"sizemode":"maximized","width":"720","height":"688","screenX":"0","screenY":"0"}}}' > "$prof/xulstore.json"
+	fi
+	exec env PAN_MESA_DEBUG=noafbc MOZ_ENABLE_WAYLAND=1 thunderbird --profile "$prof" "$@"
+fi
+if ! id -u "$U" >/dev/null 2>&1; then
+	echo "titan-thunderbird: user $U missing (see docs/desktop.md)" >&2
+	exit 1
+fi
+: "${XDG_RUNTIME_DIR:?not in a Wayland session}"
+case "${WAYLAND_DISPLAY:-wayland-0}" in
+	/*) sock=$WAYLAND_DISPLAY ;;
+	*) sock=$XDG_RUNTIME_DIR/${WAYLAND_DISPLAY:-wayland-0} ;;
+esac
+
+uid=$(id -u "$U")
+home=$(getent passwd "$U" | cut -d: -f6)
+rt=/run/user/$uid
+install -d -m 700 -o "$U" -g "$U" "$rt"
+setfacl -m "u:$U:x" "$XDG_RUNTIME_DIR"
+setfacl -m "u:$U:rw" "$sock"
+pulse=$XDG_RUNTIME_DIR/pulse
+if [ -S "$pulse/native" ]; then
+	setfacl -m "u:$U:x" "$pulse"
+	setfacl -m "u:$U:rw" "$pulse/native"
+fi
+
+# one fixed profile, its main window maximized from the first start (Thunderbird
+# keeps a window's size mode in xulstore.json, and there is no flag for it)
+prof=$home/profile
+if [ ! -e "$prof/xulstore.json" ]; then
+	install -d -m 700 -o "$U" -g "$U" "$prof"
+	printf '%s\n' '{"chrome://messenger/content/messenger.xhtml":{"messengerWindow":{"sizemode":"maximized","width":"720","height":"688","screenX":"0","screenY":"0"}}}' > "$prof/xulstore.json"
+	chown "$U:$U" "$prof/xulstore.json"
+fi
+
+# PAN_MESA_DEBUG=noafbc: as for Chromium (Mesa 22.3 Panfrost, Mali-G72)
+exec runuser -u "$U" -- env -i \
+	HOME="$home" USER="$U" LOGNAME="$U" PATH=/usr/bin:/bin \
+	PAN_MESA_DEBUG=noafbc MOZ_ENABLE_WAYLAND=1 \
+	LANG="${LANG:-C.UTF-8}" XDG_RUNTIME_DIR="$rt" WAYLAND_DISPLAY="$sock" \
+	PULSE_SERVER="unix:$pulse/native" \
+	thunderbird --profile "$prof" "$@"

@@ -1,0 +1,594 @@
+#!/usr/bin/python3
+"""
+titan-compass: a compass with the GPS beside it (GTK 4, titan_ui4).
+
+The heading is tilt-compensated: the magnetometer's field and the
+accelerometer's gravity give the phone's attitude (Android's
+getRotationMatrix), and the heading is where the top edge points; held
+upright, where the camera points. The magnetometer is calibrated by the
+sensor hub, which reports how sure it is (0-3): move the phone in a figure
+eight until it says Good. The field strength is a check too: the Earth's is
+25-65 uT; much more means a magnet or steel nearby.
+
+The GPS button switches the receiver (titan-location, like the Location app)
+and the panel shows gpsd's fix. With a fix gpsd also knows the magnetic
+declination there (its "magvar", from the World Magnetic Model), and the
+compass can then point to true north: tap the dial to switch.
+
+A bubble in the middle of the dial shows how level the phone is.
+"""
+import json
+import math
+import os
+import socket
+import subprocess
+import sys
+import time
+
+import titan_ui4 as ui
+import cairo  # noqa: E402
+import gi  # noqa: E402
+
+gi.require_version("PangoCairo", "1.0")
+from gi.repository import GLib, Gtk, Pango, PangoCairo  # noqa: E402
+import titan_sensors  # noqa: E402
+
+TITAN_LOCATION = "/usr/local/bin/titan-location"
+GPSD = ("127.0.0.1", 2947)
+POINTS = ("N", "NNE", "NE", "ENE", "E", "ESE", "SE", "SSE",
+          "S", "SSW", "SW", "WSW", "W", "WNW", "NW", "NNW")
+ACCURACY = {0: ("Unreliable", (1.0, 0.42, 0.48)), 1: ("Low", (0.95, 0.65, 0.3)),
+            2: ("Medium", (1.0, 0.82, 0.29)), 3: ("Good", (0.48, 0.88, 0.48))}
+FIX = {0: "no data", 1: "no fix yet", 2: "2D fix", 3: "3D fix"}
+ACCENT = (1.0, 0.824, 0.29)
+DANGER = (1.0, 0.42, 0.48)
+DIM = (1, 1, 1, 0.72)
+# the declination where the last fix was: true north without GPS running (it
+# changes ~1 degree per 100-200 km, so an old fix nearby is good enough)
+DECL_FILE = os.path.expanduser("~/.local/share/titan-sensors/declination.json")
+
+
+def cross(a, b):
+    return (a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0])
+
+
+def norm(v):
+    m = math.sqrt(sum(c * c for c in v))
+    return tuple(c / m for c in v) if m > 1e-9 else None
+
+
+def location_on():
+    try:
+        return subprocess.run([TITAN_LOCATION, "status"], capture_output=True,
+                              text=True, timeout=5).stdout.strip() == "on"
+    except (OSError, subprocess.TimeoutExpired):
+        return False
+
+
+def fmt_coord(v, pos, neg):
+    return "—" if v is None else "%.5f° %s" % (abs(v), pos if v >= 0 else neg)
+
+
+class CompassApp(ui.AppWindow):
+    def __init__(self, app):
+        self.gps_btn = ui.GlassButton("GPS", icon=ui.ICONS["location"], height=46, size=17,
+                                      toggle=True)
+        self.gps_btn.set_tooltip_text("Switch the GPS receiver (as in Location)")
+        self.gps_btn.connect("clicked", self.on_gps)
+        cal_btn = ui.GlassButton("Calibrate", height=46, size=17)
+        cal_btn.set_tooltip_text("Gather readings again: turn the phone through a figure eight")
+        cal_btn.connect("clicked", self.on_calibrate)
+        super().__init__(app, "Compass", "Magnetic north", actions=(cal_btn, self.gps_btn),
+                         tilt=False)
+        self.connect("close-request", self.on_quit)
+
+        self.acc = titan_sensors.Sensor("acc", hz=50)
+        self.mag = titan_sensors.Sensor("mag", hz=50)
+        self.cal = titan_sensors.MagCal()
+        self.calibrating = not self.cal.calibrated()
+        self.g = None           # gravity, smoothed (device axes, m/s^2)
+        self.m = None           # field, smoothed (uT)
+        self.heading = None     # displayed, degrees, smoothed
+        self.mode = "top"       # "top" edge or "back" (camera) points
+        self.tilt = 0.0
+        self.want_true = True       # true north whenever the declination is known
+        self.true_north = False
+        try:
+            with open(DECL_FILE) as f:
+                self.saved_dec = json.load(f)
+        except (OSError, ValueError):
+            self.saved_dec = None
+        self.rates = {"acc": 0.0, "mag": 0.0}
+        self.counts = {"acc": 0, "mag": 0}
+        self.rate_t = time.monotonic()
+        self.paused = True
+
+        self.sock = None
+        self.buf = b""
+        self.tpv = {}
+        self.sats = None
+        self.gps_on = False
+        self.busy = False
+
+        self.area = Gtk.DrawingArea()
+        self.area.set_vexpand(True)
+        self.area.set_draw_func(self.on_draw)
+        tap = Gtk.GestureClick()
+        tap.connect("pressed", lambda g, n, x, y: self.on_tap(x, y))
+        self.area.add_controller(tap)
+        self.area.set_margin_bottom(10)
+        self.body.append(self.area)
+
+        self.connect("notify::is-active", lambda *a: self.update_pause())
+        self.area.add_tick_callback(self.on_tick)
+        GLib.timeout_add(500, self.watch_screen)
+        GLib.timeout_add_seconds(3, self.refresh_gps)
+        GLib.timeout_add_seconds(2, self.ensure_gpsd)
+        self.refresh_gps()
+
+    # ---- running or paused ----
+
+    def watch_screen(self):
+        self.update_pause()
+        return True
+
+    def update_pause(self):
+        paused = not self.is_active() or titan_sensors.screen_off()
+        if paused != self.paused:
+            self.paused = paused
+            if paused:
+                self.acc.stop()
+                self.mag.stop()
+            else:
+                self.acc.start()
+                self.mag.start()
+            self.area.queue_draw()
+
+    def on_quit(self, *a):
+        self.acc.stop()
+        self.mag.stop()
+        if self.sock:
+            self.sock.close()
+        return False
+
+    # ---- input ----
+
+    def on_tap(self, x, y):
+        if self.declination() is not None:
+            self.want_true = not self.want_true
+            self.heading = None
+        return True
+
+    def on_calibrate(self, b):
+        self.cal.restart()
+        self.calibrating = True
+        self.cal_fit = None
+
+    # ---- the GPS ----
+
+    def refresh_gps(self):
+        if not self.busy:
+            on = location_on()
+            self.gps_on = on
+            self.gps_btn.set_active(on)
+            if not on:
+                self.tpv, self.sats = {}, None
+        return True
+
+    def on_gps(self, b):
+        if self.busy:
+            return
+        self.busy = True
+        proc = subprocess.Popen([TITAN_LOCATION, "on" if b.get_active() else "off"])
+        GLib.child_watch_add(GLib.PRIORITY_DEFAULT, proc.pid, self.gps_done)
+
+    def gps_done(self, pid, status):
+        self.busy = False
+        self.refresh_gps()
+
+    def ensure_gpsd(self):
+        if self.sock is None and self.gps_on:
+            try:
+                s = socket.create_connection(GPSD, timeout=2)
+                s.sendall(b'?WATCH={"enable":true,"json":true}\n')
+                s.setblocking(False)
+                self.sock = s
+                GLib.io_add_watch(s.fileno(), GLib.IO_IN | GLib.IO_HUP | GLib.IO_ERR, self.on_gpsd)
+            except OSError:
+                self.sock = None
+        return True
+
+    def on_gpsd(self, fd, cond):
+        try:
+            data = self.sock.recv(65536)
+        except BlockingIOError:
+            return True
+        except OSError:
+            data = b""
+        if not data:
+            self.sock.close()
+            self.sock = None
+            return False
+        self.buf += data
+        while b"\n" in self.buf:
+            line, self.buf = self.buf.split(b"\n", 1)
+            try:
+                msg = json.loads(line)
+            except ValueError:
+                continue
+            if msg.get("class") == "TPV":
+                self.tpv = msg
+                self.remember_declination(msg)
+            elif msg.get("class") == "SKY":
+                sats = msg.get("satellites")
+                if sats is not None:
+                    self.sats = (sum(1 for x in sats if x.get("used")), len(sats))
+                elif "uSat" in msg:
+                    self.sats = (msg.get("uSat", 0), msg.get("nSat", 0))
+        return True
+
+    def live_declination(self):
+        """East-positive magnetic declination from gpsd, with a fix."""
+        if self.gps_on and self.tpv.get("mode", 0) >= 2:
+            return self.tpv.get("magvar")
+        return None
+
+    def declination(self):
+        """The live one, else the last fix's."""
+        dec = self.live_declination()
+        if dec is None and self.saved_dec:
+            dec = self.saved_dec.get("magvar")
+        return dec
+
+    def remember_declination(self, t):
+        dec = t.get("magvar") if t.get("mode", 0) >= 2 else None
+        if dec is None or t.get("lat") is None:
+            return
+        old = self.saved_dec or {}
+        if (abs(old.get("magvar", 999) - dec) < 0.05 and
+                time.time() - old.get("saved", 0) < 3600):
+            return
+        self.saved_dec = {"magvar": dec, "lat": t["lat"], "lon": t["lon"],
+                          "time": t.get("time"), "saved": time.time()}
+        try:
+            os.makedirs(os.path.dirname(DECL_FILE), exist_ok=True)
+            with open(DECL_FILE + ".tmp", "w") as f:
+                json.dump(self.saved_dec, f)
+            os.replace(DECL_FILE + ".tmp", DECL_FILE)
+        except OSError:
+            pass
+
+    # ---- the sensors ----
+
+    def read_sensors(self):
+        self.acc.keep_alive()
+        self.mag.keep_alive()
+        acc, mag = self.acc.read(), self.mag.read()
+        self.counts["acc"] += len(acc)
+        self.counts["mag"] += len(mag)
+        for _t, a, _s in acc:
+            self.g = a if self.g is None else tuple(o + 0.2 * (n - o) for o, n in zip(self.g, a))
+        for _t, b, st in mag:
+            if st < 2:                      # the hub's own calibration isn't there
+                c = self.cal.c
+                self.cal.feed(b)
+                if self.calibrating and self.cal.c is not None and self.cal.c != c:
+                    self.calibrating = False
+                    self.heading = None
+                b = self.cal.correct(b)
+            self.m = b if self.m is None else tuple(o + 0.2 * (n - o) for o, n in zip(self.m, b))
+        now = time.monotonic()
+        if now - self.rate_t >= 1.0:
+            for k in self.counts:
+                self.rates[k] = self.counts[k] / (now - self.rate_t)
+                self.counts[k] = 0
+            self.rate_t = now
+
+    def field_parts(self):
+        """(total, horizontal, dip in degrees) of the field, or None. The
+        dip is positive where the field points down (north of the
+        magnetic equator)."""
+        if self.m is None or self.g is None:
+            return None
+        A = norm(self.g)
+        if A is None:
+            return None
+        up = sum(a * b for a, b in zip(self.m, A))
+        f = math.sqrt(sum(c * c for c in self.m))
+        hz = math.sqrt(max(0.0, f * f - up * up))
+        return f, hz, math.degrees(math.atan2(-up, hz))
+
+    def disturbed(self):
+        """Earth's horizontal field is 12 uT or more outside the polar
+        regions, and its total 20-70 uT: less (or more) is a magnet, steel,
+        or a laptop next to the phone."""
+        parts = self.field_parts()
+        if parts is None:
+            return False
+        f, hz, _ = parts
+        return hz < 12 or not 20 <= f <= 70
+
+    def raw_heading(self):
+        """Degrees from magnetic north, or None (no data, or the field is
+        along gravity)."""
+        if self.g is None or self.m is None:
+            return None
+        A = norm(self.g)
+        H = norm(cross(self.m, self.g))     # east
+        if A is None or H is None:
+            return None
+        M = cross(A, H)                     # north
+        self.tilt = math.degrees(math.acos(max(-1.0, min(1.0, A[2]))))
+        # top edge while it's fairly flat, the camera's direction upright
+        # (face down the top edge again: the camera points at the sky)
+        if self.mode == "top" and 55 < self.tilt < 125:
+            self.mode = "back"
+        elif self.mode == "back" and not 45 < self.tilt < 135:
+            self.mode = "top"
+        if self.mode == "top":
+            e, n = H[1], M[1]
+        else:
+            e, n = -H[2], -M[2]
+        return math.degrees(math.atan2(e, n)) % 360
+
+    def on_tick(self, widget, clock):
+        if self.paused:
+            return True
+        self.read_sensors()
+        h = self.raw_heading()
+        if h is not None:
+            dec = self.declination()
+            self.true_north = self.want_true and dec is not None
+            if self.true_north:
+                h = (h + dec) % 360
+            if self.heading is None:
+                self.heading = h
+            else:
+                d = (h - self.heading + 540) % 360 - 180
+                self.heading = (self.heading + 0.18 * d) % 360
+        dec = self.declination()
+        if dec is None:
+            sub = "Magnetic north · a GPS fix once gives true north"
+        else:
+            sub = "%s north · declination %.1f° %s%s" % (
+                "True" if self.true_north else "Magnetic", abs(dec), "E" if dec >= 0 else "W",
+                "" if self.live_declination() is not None else " (last fix)")
+        if sub != self.header.subtitle.get_text():
+            self.header.set_subtitle(sub)
+        widget.queue_draw()
+        return True
+
+    # ---- drawing ----
+
+    def text(self, cr, s, x, y, size, align=0.0, rgba=(1, 1, 1, 1), bold=False, mono=False):
+        layout = PangoCairo.create_layout(cr)
+        layout.set_font_description(Pango.FontDescription(
+            "%s %s%d" % ("Monospace" if mono else "Sans", "Bold " if bold else "", size)))
+        layout.set_text(s, -1)
+        w, h = layout.get_pixel_size()
+        cr.set_source_rgba(*rgba)
+        cr.move_to(x - w * align, y)
+        PangoCairo.show_layout(cr, layout)
+        return w, h
+
+    def text_centered(self, cr, s, x, y, size, rgba=(1, 1, 1, 1), bold=False):
+        layout = PangoCairo.create_layout(cr)
+        layout.set_font_description(Pango.FontDescription("Sans %s%d" % ("Bold " if bold else "", size)))
+        layout.set_text(s, -1)
+        w, h = layout.get_pixel_size()
+        cr.set_source_rgba(*rgba)
+        cr.move_to(x - w / 2, y - h / 2)
+        PangoCairo.show_layout(cr, layout)
+
+    def draw_dial(self, cr, cx, cy, R):
+        # the glass disc
+        for i, a in enumerate((0.10, 0.07, 0.04)):
+            cr.arc(cx, cy + 5 + 2 * i, R + i, 0, 2 * math.pi)
+            cr.set_source_rgba(0, 0, 0, a)
+            cr.fill()
+        bg = cairo.RadialGradient(cx - R * 0.3, cy - R * 0.4, R * 0.1, cx, cy, R)
+        bg.add_color_stop_rgba(0, 1, 1, 1, 0.16)
+        bg.add_color_stop_rgba(1, 1, 1, 1, 0.06)
+        cr.arc(cx, cy, R, 0, 2 * math.pi)
+        cr.set_source(bg)
+        cr.fill()
+        cr.arc(cx, cy, R, 0, 2 * math.pi)
+        cr.set_line_width(1.4)
+        cr.set_source_rgba(1, 1, 1, 0.6)
+        cr.stroke()
+
+        hd = self.heading
+        cr.save()
+        cr.translate(cx, cy)
+        cr.rotate(-math.radians(hd or 0.0))
+        live = hd is not None and not self.disturbed()
+        ink = 1.0 if live else 0.35
+        # ticks: every 5 degrees, longer every 30
+        for d in range(0, 360, 5):
+            a = math.radians(d)
+            big = d % 30 == 0
+            r0 = R - (20 if big else 11)
+            cr.move_to(r0 * math.sin(a), -r0 * math.cos(a))
+            cr.line_to((R - 5) * math.sin(a), -(R - 5) * math.cos(a))
+            cr.set_line_width(2.4 if big else 1.2)
+            cr.set_source_rgba(1, 1, 1, (0.85 if big else 0.45) * ink)
+            cr.stroke()
+        for d, lab in ((0, "N"), (90, "E"), (180, "S"), (270, "W")):
+            a = math.radians(d)
+            r = R - 44
+            cr.save()
+            cr.translate(r * math.sin(a), -r * math.cos(a))
+            cr.rotate(a)
+            col = (*DANGER, ink) if d == 0 else (1, 1, 1, ink)
+            self.text_centered(cr, lab, 0, 0, 22, rgba=col, bold=True)
+            cr.restore()
+        for d in range(30, 360, 30):
+            if d % 90 == 0:
+                continue
+            a = math.radians(d)
+            r = R - 38
+            cr.save()
+            cr.translate(r * math.sin(a), -r * math.cos(a))
+            cr.rotate(a)
+            self.text_centered(cr, str(d), 0, 0, 12, rgba=(1, 1, 1, 0.7 * ink))
+            cr.restore()
+        # the needle: north red, south white
+        L = R - 70
+        for sgn, col in ((1, DANGER), (-1, (0.92, 0.95, 1.0))):
+            cr.move_to(0, -sgn * L)
+            cr.line_to(11, 0)
+            cr.line_to(-11, 0)
+            cr.close_path()
+            cr.set_source_rgba(*col, 0.92 * ink)
+            cr.fill()
+        cr.restore()
+        # the lubber line: where the phone points
+        cr.move_to(cx, cy - R + 2)
+        cr.line_to(cx - 11, cy - R - 16)
+        cr.line_to(cx + 11, cy - R - 16)
+        cr.close_path()
+        cr.set_source_rgba(*ACCENT, 1)
+        cr.fill()
+        # the bubble level in the middle: the bubble floats uphill
+        lr = 46
+        cr.arc(cx, cy, lr, 0, 2 * math.pi)
+        cr.set_source_rgba(0.06, 0.09, 0.2, 0.55)
+        cr.fill_preserve()
+        cr.set_line_width(1.2)
+        cr.set_source_rgba(1, 1, 1, 0.5)
+        cr.stroke()
+        cr.arc(cx, cy, 12, 0, 2 * math.pi)
+        cr.set_source_rgba(1, 1, 1, 0.35)
+        cr.stroke()
+        if self.g is not None and self.mode == "top":
+            A = norm(self.g)
+            # uphill on the screen is (x, -y) of gravity's reaction
+            k = min(1.0, math.hypot(A[0], A[1]) / math.sin(math.radians(20)))
+            ang = math.atan2(-A[1], A[0])
+            bx, by = cx + (lr - 13) * k * math.cos(ang), cy + (lr - 13) * k * math.sin(ang)
+            level = self.tilt < 2.5
+            cr.arc(bx, by, 10, 0, 2 * math.pi)
+            col = (0.48, 0.88, 0.48) if level else (0.75, 0.95, 1.0)
+            cr.set_source_rgba(*col, 0.8)
+            cr.fill()
+            cr.arc(bx - 3, by - 3, 3, 0, 2 * math.pi)
+            cr.set_source_rgba(1, 1, 1, 0.9)
+            cr.fill()
+
+    def draw_info(self, cr, x, y, w):
+        hd = self.heading
+        if hd is None:
+            msg = "No compass data" if self.mag.fd >= 0 or self.paused else \
+                "No magnetometer (/dev/m_mag_misc)"
+            self.text(cr, msg, x, y, 15, rgba=DIM)
+            y += 30
+        else:
+            # the degrees, then the point of the compass and what points
+            _, th = self.text(cr, "%d°" % round(hd % 360), x, y - 6, 40, bold=True)
+            y += th - 10
+            pw, _ = self.text(cr, POINTS[int((hd % 360 + 11.25) / 22.5) % 16], x, y, 18,
+                              bold=True, rgba=ACCENT + (1,))
+            self.text(cr, "top edge" if self.mode == "top" else "camera side",
+                      x + pw + 10, y + 4, 12, rgba=DIM)
+            y += 36
+        # the magnetometer
+        st = self.mag.status if self.mag.fd >= 0 else 0
+        if st >= 2:
+            name, col = ACCURACY[st]
+        elif self.calibrating:
+            name, col = "%d %%" % round(100 * self.cal.coverage()), ACCENT
+        elif self.cal.calibrated():
+            name, col = ACCURACY[3]
+        else:
+            name, col = ACCURACY[0]
+        self.text(cr, "Calibration", x, y, 13, rgba=DIM)
+        self.text(cr, name, x + w, y, 13, align=1, bold=True, rgba=col + (1,))
+        y += 22
+        if self.calibrating and st < 2 and self.mag.fd >= 0:
+            self.text(cr, "Turn the phone slowly\nthrough a figure eight", x, y, 12, rgba=(*ACCENT, 0.9))
+            y += 40
+        parts = self.field_parts()
+        if parts is not None:
+            f, hz, dip = parts
+            odd = self.disturbed()
+            self.text(cr, "Field", x, y, 13, rgba=DIM)
+            self.text(cr, "%.0f µT, dip %.0f°" % (f, dip), x + w, y, 13, align=1, mono=True,
+                      rgba=(*DANGER, 1) if not 20 <= f <= 70 else (1, 1, 1, 1))
+            y += 22
+            self.text(cr, "Horizontal", x, y, 13, rgba=DIM)
+            self.text(cr, "%.1f µT" % hz, x + w, y, 13, align=1, mono=True,
+                      rgba=(*DANGER, 1) if hz < 12 else (1, 1, 1, 1))
+            y += 22
+            if odd:
+                self.text(cr, "Magnet or steel nearby:\nthe heading is unreliable", x, y, 12,
+                          rgba=(*DANGER, 0.95))
+                y += 40
+        self.text(cr, "Tilt", x, y, 13, rgba=DIM)
+        self.text(cr, "%.0f°" % self.tilt if self.g is not None else "—", x + w, y, 13,
+                  align=1, mono=True)
+        y += 22
+        self.text(cr, "Rate acc/mag", x, y, 12, rgba=DIM)
+        self.text(cr, "%.0f/%.0f Hz" % (self.rates["acc"], self.rates["mag"]), x + w, y, 12,
+                  align=1, mono=True, rgba=DIM)
+        y += 30
+        # the GPS
+        cr.move_to(x, y)
+        cr.line_to(x + w, y)
+        cr.set_line_width(1)
+        cr.set_source_rgba(1, 1, 1, 0.25)
+        cr.stroke()
+        y += 10
+        t = self.tpv
+        if not self.gps_on:
+            self.text(cr, "GPS off", x, y, 15, bold=True, rgba=DIM)
+            y += 26
+            dec = self.declination()
+            if dec is None:
+                self.text(cr, "GPS button: position,\ntrue north", x, y, 12, rgba=DIM)
+            else:
+                self.text(cr, "Declination %.1f° %s\nfrom the last fix" % (
+                    abs(dec), "E" if dec >= 0 else "W"), x, y, 12, rgba=DIM)
+                self.text(cr, "Tap the dial: %s north" % ("magnetic" if self.true_north else "true"),
+                          x, y + 40, 12, rgba=(*ACCENT, 0.9))
+            return
+        mode = t.get("mode", 0)
+        state = FIX.get(mode, "?") if mode >= 2 else "Searching…"
+        self.text(cr, state[0].upper() + state[1:], x, y, 15, bold=True,
+                  rgba=(0.48, 0.88, 0.48, 1) if mode >= 2 else (*ACCENT, 1))
+        if self.sats:
+            self.text(cr, "%d/%d sats" % self.sats, x + w, y + 2, 12, align=1, rgba=DIM)
+        y += 26
+        rows = [("Lat", fmt_coord(t.get("lat"), "N", "S")),
+                ("Lon", fmt_coord(t.get("lon"), "E", "W"))]
+        alt = t.get("altMSL", t.get("alt"))
+        rows.append(("Alt", "—" if alt is None else "%.0f m" % alt))
+        spd = t.get("speed")
+        rows.append(("Speed", "—" if spd is None else "%.1f km/h" % (spd * 3.6)))
+        trk = t.get("track")
+        rows.append(("Course", "—" if trk is None or (spd or 0) < 0.5 else "%.0f° true" % trk))
+        dec = self.declination()
+        rows.append(("Declin.", "—" if dec is None else "%.1f° %s" % (abs(dec), "E" if dec >= 0 else "W")))
+        for k, v in rows:
+            self.text(cr, k, x, y, 12, rgba=DIM)
+            self.text(cr, v, x + w, y, 12, align=1, mono=True)
+            y += 20
+        if dec is not None:
+            self.text(cr, "Tap the dial: %s north" % ("magnetic" if self.true_north else "true"),
+                      x, y + 4, 12, rgba=(*ACCENT, 0.9))
+
+    def on_draw(self, widget, cr, w, h):
+        info_w = 220
+        R = min((w - info_w - 30) / 2, h / 2 - 22)
+        cx, cy = 8 + R, h / 2 + 8
+        self.draw_dial(cr, cx, cy, R)
+        self.draw_info(cr, w - info_w, 6, info_w - 4)
+        if self.paused:
+            cr.arc(cx, cy, 46, 0, 2 * math.pi)
+            cr.set_source_rgba(0.06, 0.09, 0.2, 0.85)
+            cr.fill()
+            self.text_centered(cr, "Paused", cx, cy, 13, bold=True)
+        return False
+
+
+if __name__ == "__main__":
+    sys.exit(ui.run("org.titanpocket.compass", CompassApp, lock="titan-compass"))

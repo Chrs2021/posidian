@@ -1,0 +1,28 @@
+[package]
+name = "titan-ui"
+version = "0.1.0"
+edition = "2024"
+description = "The Titan Pocket's GTK 4 app frame and water controls (titan_ui4 + titan_water4, in Rust)"
+publish = false
+
+[lib]
+path = "src/lib.rs"
+
+[[bin]]
+name = "titan-ui-demo"
+path = "src/bin/demo.rs"
+
+[dependencies]
+gtk = { package = "gtk4", version = "0.9", features = ["v4_8"] }
+serde_json = "1"
+libc = "0.2"
+# the shaders' own GL (gl.rs): GTK 4.18 no longer runs GskGLShader nodes
+glow = "0.16"
+libloading = "0.8"
+titan-sensord = { path = "../titan-sensord" }
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 4
+strip = true

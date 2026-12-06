@@ -1,0 +1,55 @@
+# The Titan Pocket desktop on titan-comp: our own compositor on tty1 (display, input, lock,
+# idle, the app switcher), with titan-shell as its shell client (the top bar, Home, the lock
+# screen, the power menu), kept running by titan-comp itself (--shell) so the shell and the apps
+# it starts share the login session's environment. It runs as the session's user, named per
+# device (the drop-in titan-comp.service.d/session-user.conf from setup-session-user.sh;
+# docs/desktop.md, "The session user"), as root without it, on tty1 in a logind session (no seat
+# manager: the user's groups give it the display, GPU and input devices). It takes wayland-1,
+# Weston's socket, so titan-powerkey, titan-call-watch and the apps find it as before.
+#
+# It replaces titan-desktop.service (Weston): the two conflict. If titan-comp keeps failing,
+# Weston starts instead (OnFailure), so the phone never boots to a dead screen. Switch:
+#   systemctl disable --now titan-desktop && systemctl enable --now titan-comp     (to titan-comp)
+#   systemctl disable --now titan-comp && systemctl enable --now titan-desktop     (to Weston)
+[Unit]
+Description=Titan Pocket desktop (titan-comp and titan-shell on tty1)
+After=systemd-user-sessions.service systemd-logind.service titan-keymap.service
+After=getty@tty1.service titan-desktop.service
+Conflicts=getty@tty1.service titan-desktop.service
+OnFailure=titan-desktop.service
+StartLimitIntervalSec=60
+StartLimitBurst=4
+
+[Service]
+Type=simple
+PAMName=titan-desktop
+# files the apps make are the user's group's too (the titan group's in the shared state)
+UMask=0002
+TTYPath=/dev/tty1
+# no reset of the console as it starts: that puts it in text mode, and the kernel's console would
+# draw over the boot splash until titan-comp's first frame (titan-comp sets the console up itself
+# and restores it as it stops; docs/desktop.md, "The boot logo")
+TTYReset=no
+StandardInput=tty-fail
+StandardOutput=journal
+StandardError=journal
+UtmpIdentifier=tty1
+UtmpMode=user
+EnvironmentFile=-/etc/default/locale
+Environment=TITAN_COMP_SOCKET=wayland-1 NO_COLOR=1 RUST_LOG=info
+# GTK 4.18's GPU renderer (Debian 13) streams its draw data through persistently mapped buffers
+# (GL_EXT_buffer_storage); on the Mali (Panfrost, Mesa 25) it drew stale frames: Home's pages
+# turned but showed only when something else made a frame. Without the extension it redraws
+# (2026-11-28). The shell and the apps it starts inherit this; titan-comp's own GL doesn't use it.
+Environment=MESA_EXTENSION_OVERRIDE=-GL_EXT_buffer_storage
+SyslogIdentifier=titan-comp
+# the display device and the GPU render node (as titan-desktop.service waits for them)
+ExecStartPre=/bin/sh -c 'for i in $(seq 100); do ls /dev/dri/by-path/platform-mtkfb-kms-card /dev/dri/by-path/platform-mediatek-drm.*-card 2>/dev/null | grep -q . && ls /dev/dri/by-path/platform-13040000.*-render 2>/dev/null | grep -q . && exit 0; sleep 0.1; done; echo "display or GPU device missing" >&2; exit 1'
+# a compositor's socket left from an earlier session (a symlink, or one no one holds), as root
+ExecStartPre=-+/bin/sh -c 'find /run/user -mindepth 2 -maxdepth 2 -type l -name "wayland-*" -delete'
+ExecStart=/usr/local/bin/titan-comp --drm --shell /usr/local/bin/titan-shell --keep /usr/local/bin/titan-ime
+Restart=always
+RestartSec=2
+
+[Install]
+WantedBy=multi-user.target

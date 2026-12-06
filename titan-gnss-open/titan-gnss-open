@@ -1,0 +1,1191 @@
+#!/usr/bin/env python3
+"""
+titan-gnss-open: GPS positions for gpsd with no libmnl (docs/gnss.md,
+"Replacing libmnl"). The open counterpart of titan-gnss + titan-mnld; run
+one or the other (the units conflict).
+
+Each session it:
+  1. makes sure it has GPS broadcast ephemeris no older than an hour or so
+     (IGS's merged file, from the first of BRDC_URLS that serves a valid one,
+     kept in STATE/brdc.rnx). Without the network it falls back, in order: the
+     file up to EPH_MAX_AGE old with what the chip decoded before; then, up to
+     SEARCH_MAX_AGE old, only to aim the search, so the chip can decode fresh
+     ephemeris from the sky; the solver never uses orbits that old;
+  2. starts titan-gps-probe and writes it the session as it goes
+     (session.cycles, with the search assignments (02) and satellite list
+     (03) of own02.regenerate for the satellites above the horizon at each
+     moment, from the last position), CHUNK s at a time, LEAD s ahead. One
+     session runs on (up to SESSION_MAX), with new orbits added as the file
+     is renewed: nothing is restarted while satellites are tracked;
+  3. reads the chip's 29 records as they come and, every couple of
+     seconds, solves a snapshot fix over the last WINDOW s of batches
+     (snapfix.fix_from): with five satellites the full rule (with a steady
+     velocity when the phone clearly moves: speed and course in RMC), with four a
+     rough fix (the height and the clock held; only while the kernel says
+     the clock is synchronised), reported with a larger DOP. It sends NMEA
+     GGA and RMC to gpsd (udp 127.0.0.1:10110); with and between fixes GSV
+     (the satellites above the horizon, with the signal of those the chip
+     tracks) and GSA (those in the fix and its DOP), so gpsd's sky view and
+     its error estimate are real.
+
+No part of libmnl is used: the DSP firmware patch comes from
+/lib/firmware/titan/mt6631-gnss-patch.bin, extracted once from the phone's
+own libmnl.so (titan-gps-probe --extract-patch; install.sh does it).
+
+While it runs it holds a wakelock (WAKE_LOCK), and titan-powerkey doesn't
+suspend while one is held: with the GPS on the chip wakes the SoC about
+once a second anyway, and a resume while the GPS runs can crash the
+CONNSYS chip (Wi-Fi with it). The lock lapses WAKE_HOLD s after the last
+renewal, so a daemon that dies doesn't keep the phone awake.
+
+/run/titan-gnss-open.status says what it is doing, for titan-location-gui, in
+JSON: never a position.
+
+The receiver must be told the crystal's offset (the session's clock frame,
+session.CLOCKS), and the crystal has two states: the trim the phone powers
+on with, and the modem's, which stays from the modem's first start until a
+power-off. With the wrong one the chip tracks nothing at all. The daemon
+starts with the one that last worked (STATE/clock), and a session that has
+tracked nothing after NO_TRACK s is ended; after two such the other is tried, with a growing
+pause between sessions while neither tracks (no sky, or a session that never
+measures, as about one in ten does).
+
+STATE (/var/lib/titan-gnss-open) holds brdc.rnx (the download), chip.rnx
+and chip-gnss.json (ephemeris the chip sent), iono (Klobuchar
+coefficients), and position: "lat lon", the last fix, which seeds the next
+session. Before the first fix it must hold a rough position (within some
+tens of km). They say where the phone is or was: they stay on the phone.
+"""
+import collections
+import statistics
+import ctypes
+import datetime
+import importlib.util
+import math
+import os
+import signal
+import socket
+import subprocess
+import sys
+import threading
+import time
+import traceback
+import urllib.request
+import gzip
+import json
+
+LIB = os.path.dirname(os.path.abspath(__file__))
+STATE = os.environ.get("TITAN_GNSS_OPEN_STATE", "/var/lib/titan-gnss-open")
+PROBE = os.environ.get("TITAN_GPS_PROBE", "/usr/local/bin/titan-gps-probe")
+GPSD = ("127.0.0.1", 10110)
+SESSION_MAX = 6 * 3600  # s: a session ends by itself after this (its 16-bit time counters wrap at 18 h)
+CHUNK = 1               # s of script handed to the probe at a time
+LEAD = 1.5              # s before its time that a piece is written: its 02 frames follow what the chip tracks
+TRACK_AGE = 3           # s since its last tracked record that a satellite keeps the track form of 02
+TRACK = os.environ.get("TITAN_GNSS_TRACK", "0") != "0"     # 1: libmnl's track form once locked; off since
+# 2026-11-14: with the centre known only to tens of hertz, live sessions held more
+# satellites in the search form (seven locked, fixes) than with it (three, then one)
+LOST = 300              # s without a tracked satellite, after some were: start over (the crystal may have changed)
+RETRY = 10              # s before the next session when the chip did not answer (then doubling)
+REST = 10               # s the receiver is left alone after a session: one started sooner often never measures
+CLOSED = "/run/titan-gnss-open.closed"      # touched when a session ends, for the next daemon too
+QUICK_DOP = 3.0         # a rough (four-satellite) fix reports its HDOP times this
+# The clock loop. The crystal's frequency drifts as the phone warms (libmnl moved B by
+# +360 Hz in 7 minutes, 2026-11-10), and the chip's records show it as a Doppler error
+# common to all satellites. Each satellite's record Doppler less the ephemeris Doppler
+# has its own steady offset too (docs/gnss-open.md), so the drift is taken as the median,
+# over satellites in full lock, of each one's change since its first seconds.
+DRIFT_GAIN = float(os.environ.get("TITAN_GNSS_CLOCK_GAIN", "0"))   # B change per Hz of drift; 0: measure only
+# Raising B by 100 Hz acts like moving the search term by -100 Hz (2026-11-13), so
+# B follows a drift of +d Hz with gain -1, the term with +1 (TITAN_GNSS_AIM_GAIN).
+# What either follows is the drift from two satellites or more, held within
+# DRIFT_CLAMP and slewed at DRIFT_SLEW Hz a second: live estimates from one
+# satellite jumped by -80 to -220 Hz now and then (2026-11-14), and a B step of
+# 200 Hz lost every locked satellite (libmnl moves B by 30 Hz a second at most).
+DRIFT_MIN_SATS = 2
+DRIFT_CLAMP = 100.0     # Hz
+DRIFT_SLEW = float(os.environ.get("TITAN_GNSS_DRIFT_SLEW", "5"))     # Hz per second
+# The GPS acquisition controller (2026-11-13). The chip searches each satellite
+# around the 02 frame's centre, within its window; libmnl (traced under Android)
+# aims every GPS satellite at its geometric Doppler plus one common term, corrects
+# that term once the chip has a satellite and narrows the windows, and the chip
+# then locks satellites down to ~20 dB-Hz. The chip's own Doppler reports don't
+# give the term (each satellite's is off by its own +-100 Hz), so it is learned
+# from where locks happen: satellites not yet locked are searched at geometric +
+# the term with a narrow window; while nothing new locks the term is dithered
+# (AIM_DITHER, AIM_STEP s each); each new lock credits the term in use AIM_LAG s
+# before, and the median of the credits becomes the term, kept per clock profile
+# in STATE/aim-<profile>. Scripted runs at the window under the modem's trim,
+# 70-120 s each, GPS satellites in full lock: -150 Hz / 512 Hz (before) 0-2;
+# -234 / 101: 1-5; -300 / 101: 3-5; -370 / 101: 4-6; -30 / 101: 0; narrower windows:
+# 1-3. Raising B by 100 Hz did about what moving the term by -100 Hz did.
+AIM_START = {"modem": -350.0, "preloader": -150.0}      # Hz: the term (learned values, with AIM_LEARN, start here)
+# Learning by dither and credits (below) is off by default: a lock comes seconds after
+# the search that found it, and with the term dithered every AIM_STEP s the credit
+# goes to a guess. Live (2026-11-14 00:51) two locks credited the +80 Hz step and the
+# term moved to -250 Hz, outside the region the side-by-side runs found best, and the
+# session held two satellites.
+AIM_LEARN = os.environ.get("TITAN_GNSS_AIM_LEARN", "0") != "0"
+AIM_WINDOW = int(os.environ.get("TITAN_GNSS_GPS_WINDOW", "101"))   # Hz, searching satellites
+AIM = os.environ.get("TITAN_GNSS_AIM", "1") != "0"      # 0: as before (-150 Hz, 512 Hz, no learning)
+AIM_DITHER = (0.0, 80.0, -80.0)
+AIM_STEP = 4.0          # s per dither step
+AIM_QUIET = 6.0         # s without a new lock before the term is dithered
+AIM_LAG = 3.0           # s from a satellite's search to its lock, for the credit
+AIM_SPAN = 250.0        # Hz: the learned term stays this close to AIM_START
+AIM_MIN = 3             # credits before the term moves
+# The drift tuner: the right term moves as the crystal warms after the receiver
+# powers up (libmnl's moved +140 Hz in its first minute, then slower), and weak
+# satellites fade after ~2 minutes when the term stays put. The term follows a ramp
+# of AIM_RAMP Hz a minute for the first AIM_RAMP_SECS s, plus AIM_GAIN times the
+# drift the locked satellites' Doppler shows; credits are taken against the base
+# (the term less the ramp), and a satellite locking again after AIM_RELOCK s lost
+# credits again, so the base is corrected while the session runs.
+AIM_RAMP = float(os.environ.get("TITAN_GNSS_AIM_RAMP", "0"))       # Hz per minute
+AIM_RAMP_SECS = float(os.environ.get("TITAN_GNSS_AIM_RAMP_SECS", "240"))
+AIM_GAIN = float(os.environ.get("TITAN_GNSS_AIM_GAIN", "0"))       # term per Hz of measured drift
+AIM_RELOCK = 10.0
+LOCKED = (b"\x02\x51", b"\x02\x61")   # 29 status bytes 6-7 of a satellite in full lock
+FIX_CN0 = 12            # dB-Hz: a locked record's code phase is good from here
+# Batches of two satellites or more go into the fix: each constellation's batch has
+# its own clock bias, so three GPS and two GLONASS satellites measured together
+# constrain what four GPS ones do (snapfix.counted, epochs). Replayed over the
+# 2026-10-30 window recording cut to three GPS and two GLONASS satellites: no fix
+# with batches of four, rough fixes from 17 s at 58 m median with batches of two.
+FIX_MIN_BATCH = int(os.environ.get("TITAN_GNSS_MIN_BATCH", "2"))
+# Per-satellite steering of the 02 frames (TITAN_GNSS_STEER), an experiment:
+#   off       every satellite searched at geometric + the term, AIM_WINDOW wide
+#   narrow    as libmnl does once a satellite locks (Android trace 2026-11-13: 96,
+#             12, 7, then 4 Hz a second apart), around the same centre; back to the
+#             search window STEER_LOST s after its last locked record
+#   recentre  each GPS satellite the chip reports (detected or locked) moved by its
+#             record Doppler less geometry, less the median of that over all
+#             satellites (the record Doppler's frame): what libmnl does NOT do
+STEER = os.environ.get("TITAN_GNSS_STEER", "off")
+NARROW = ((1.0, 96), (2.0, 12), (3.0, 7))   # s since the lock -> window Hz; 4 after
+NARROW_LAST = 4
+STEER_LOST = 3.0
+RECENTRE_N = 5          # record deviations a satellite's shift is the median of
+RECENTRE_AGE = 5.0      # s a shift is kept after the satellite's last report
+STATS_EVERY = 30        # s between "locks:" lines in the log
+DRIFT_MAX = 2000.0      # Hz: B is never moved further than this from the profile's
+B_STEP = os.environ.get("TITAN_GNSS_B_STEP", "")   # "SECONDS:HZ": a test step in B, to measure its effect
+DRIFT_LOG = float(os.environ.get("TITAN_GNSS_DRIFT_LOG", "30"))   # s between "clock:" lines in the journal
+WINDOW = 60             # s of batches in each fix (90 s: sharper, laggier)
+HEIGHT = (0.0, 300.0)   # a-priori height above the ellipsoid and its sigma, m
+EVERY = 2               # s between fixes
+SLOW_FIX = 1.5          # s: a solve this long is logged (it holds up the chip's reader)
+EPH_REFRESH = 3600      # s: fetch the ephemeris again after this
+EPH_MAX_AGE = 4 * 3600  # s: older than this, don't use it in a fix
+SEARCH_MAX_AGE = 48 * 3600  # s: older than this, don't even aim the search with it
+GAP = 15                # s between sessions (the receiver needs a moment)
+GAP_MAX = 300           # s between sessions that keep failing: don't hammer the chip
+SILENCE = 90            # s with nothing from the probe: the chip stopped, start over
+NO_TRACK = 75           # s without a tracked satellite before the other clock is tried
+TRACK_CN0 = 10          # dB-Hz: below this a "tracked" record is noise (the wrong clock gives a few at -3)
+TRACK_MIN = 5           # records at TRACK_CN0 or more that count as tracking
+EARLIEST = 1767225600   # 2026-01-01: a clock before this has not been set
+MIN_CN0 = 15
+SKY_EVERY = 30          # s between elevations and azimuths (they move slowly)
+SNR_AGE = 10            # s: a satellite not heard for this long has no SNR in GSV
+WAKE_LOCK = "titan-gnss-open"   # its name in /sys/power/wake_lock
+WAKE_HOLD = 30          # s the wakelock lasts unless renewed (every WAKE_HOLD / 3)
+# BKG's three served when these were added (2026-11-04); IGN timed out then, and is here
+# because it is another organisation. A login page answers 200: fetch_orbits checks the file.
+BRDC_URLS = (
+    "https://igs.bkg.bund.de/root_ftp/IGS/BRDC/{y}/{doy:03d}/BRDC00WRD_S_{y}{doy:03d}0000_01D_MN.rnx.gz",
+    "https://igs.bkg.bund.de/root_ftp/IGS/BRDC/{y}/{doy:03d}/BRDC00WRD_R_{y}{doy:03d}0000_01D_MN.rnx.gz",
+    "https://igs.bkg.bund.de/root_ftp/MGEX/BRDC/{y}/{doy:03d}/BRDC00WRD_S_{y}{doy:03d}0000_01D_MN.rnx.gz",
+    "https://igs.ign.fr/pub/igs/data/{y}/{doy:03d}/BRDC00WRD_S_{y}{doy:03d}0000_01D_MN.rnx.gz",
+)
+FETCH_TIMEOUT = 20      # s for each server
+FETCH_BACK = 3 * 3600   # s: just after midnight UTC, yesterday's file: today's hardly has anything
+MIN_ORBITS = 20         # GPS satellites a valid file has at least
+
+
+def _load(name, file):
+    spec = importlib.util.spec_from_file_location(name, os.path.join(LIB, file))
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+ge = _load("gpseph", "gpseph.py")
+sf = _load("snapfix", "snapfix.py")
+own02 = _load("own02", "own02.py")
+navsub = _load("navsub", "navsub.py")
+session_gen = _load("session", "session.py")
+mm = sf.mm
+
+
+def say(*a):
+    print("titan-gnss-open:", *a, flush=True)
+
+
+def status(state, **kw):
+    """for titan-location-gui; no position, ever"""
+    path = "/run/titan-gnss-open.status"
+    try:
+        with open(path + ".new", "w") as f:
+            json.dump(dict(state=state, at=int(time.time()), **kw), f)
+        os.replace(path + ".new", path)
+    except OSError:
+        pass
+
+
+def valid_orbits(data, least=MIN_ORBITS):
+    """the decompressed file if this is one, with at least `least` GPS satellites:
+    servers answer 200 with login pages too"""
+    if data[:2] != b"\x1f\x8b":
+        return None
+    try:
+        raw = gzip.decompress(data)
+    except (OSError, EOFError, ValueError):
+        return None
+    head, sep, rest = raw.partition(b"END OF HEADER")
+    if not sep:
+        return None
+    # a RINEX 3 navigation record starts in column 1 with its satellite
+    sats = {line[:3] for line in rest.split(b"\n") if line[:1] == b"G" and line[1:3].isdigit()}
+    return raw if len(sats) >= least else None
+
+
+def fetch_day(day, least=MIN_ORBITS):
+    """that UTC day's file from the first server with a valid one, or None"""
+    for url in BRDC_URLS:
+        host = url.split("/")[2]
+        try:
+            req = urllib.request.Request(url.format(y=day.year, doy=day.timetuple().tm_yday),
+                                         headers={"User-Agent": "titan-gnss-open"})
+            raw = valid_orbits(urllib.request.urlopen(req, timeout=FETCH_TIMEOUT).read(), least)
+        except Exception as e:                          # offline, or that server is down
+            say("ephemeris: %s: %s" % (host, type(e).__name__))
+            continue
+        if raw is None:
+            say("ephemeris: %s: not a valid file" % host)
+            continue
+        say("ephemeris fetched from %s" % host)
+        return raw
+    return None
+
+
+def fetch_orbits(path):
+    """the orbit file into path; True if a server had it. For FETCH_BACK after
+    midnight UTC that is yesterday's file with what today's has so far added: today's
+    alone has too few GPS satellites then, and yesterday's alone ends at midnight,
+    which loses GLONASS (its orbits serve an hour) from 01:00 UTC."""
+    now = datetime.datetime.now(datetime.timezone.utc)
+    day = now - datetime.timedelta(seconds=FETCH_BACK)
+    raw = fetch_day(day)
+    if raw is None:
+        return False
+    if day.date() != now.date():
+        more = fetch_day(now, least=1)
+        if more is not None:
+            raw = raw.rstrip(b"\n") + b"\n" + more.partition(b"END OF HEADER")[2].partition(b"\n")[2]
+    with open(path + ".new", "wb") as f:
+        f.write(raw)
+    os.replace(path + ".new", path)
+    return True
+
+
+def ephemeris():
+    """(the ephemeris {prn: [...]}, which tier it is), fetched again when it's old:
+    "fresh" for fixes, "search" only to aim the receiver, (None, "none") if nothing is usable"""
+    path = os.path.join(STATE, "brdc.rnx")
+    age = time.time() - os.path.getmtime(path) if os.path.exists(path) else None
+    if (age is None or age > EPH_REFRESH) and fetch_orbits(path):
+        age = 0
+    try:
+        eph = ge.load(path) if age is not None and age <= EPH_MAX_AGE else {}
+    except (OSError, StopIteration, ValueError):        # never leave a bad file to crash on
+        say("ephemeris: the file could not be read")
+        eph = {}
+    # GPS ephemeris the chip itself sent in earlier sessions (2B subframes):
+    # the newest issues, and all there is while offline
+    now = ge.gps_seconds(datetime.datetime.now(datetime.timezone.utc))
+    for prn, l in chip_ephemeris().items():
+        for e in l:
+            if abs(now - e["t_toe"]) < EPH_MAX_AGE:
+                add_ephemeris(eph, prn, e)
+    if eph:
+        return eph, "fresh"
+    if age is not None and age <= SEARCH_MAX_AGE:
+        try:
+            return ge.load(path), "search"
+        except (OSError, StopIteration, ValueError):
+            pass
+    return None, "none"
+
+
+def load_iono():
+    """Klobuchar coefficients the chip sent before (STATE/iono), into the solver"""
+    try:
+        k = tuple(map(float, open(os.path.join(STATE, "iono")).read().split()))
+        if len(k) == 8:
+            sf.IONO = k
+    except (OSError, ValueError):
+        pass
+
+
+def save_iono(k):
+    path = os.path.join(STATE, "iono")
+    with open(path + ".new", "w") as f:
+        f.write(" ".join("%.6e" % x for x in k) + "\n")
+    os.replace(path + ".new", path)
+
+
+def chip_gnss():
+    """BeiDou and GLONASS ephemerides the chip sent before (STATE/chip-gnss.json),
+    {(system, number): [ephemeris]} of the last EPH_MAX_AGE"""
+    now = ge.gps_seconds(datetime.datetime.now(datetime.timezone.utc))
+    out = {}
+    try:
+        for e in json.load(open(os.path.join(STATE, "chip-gnss.json"))):
+            if abs(now - e["t_toe"]) < EPH_MAX_AGE:
+                out.setdefault((e["sys"], e["num"]), []).append(e)
+    except (OSError, ValueError, KeyError):
+        pass
+    return out
+
+
+def save_chip_gnss(cache):
+    now = ge.gps_seconds(datetime.datetime.now(datetime.timezone.utc))
+    rows = [dict(e, num=key[1]) for key, l in cache.items() for e in l
+            if abs(now - e["t_toe"]) < EPH_MAX_AGE]
+    path = os.path.join(STATE, "chip-gnss.json")
+    with open(path + ".new", "w") as f:
+        json.dump(rows, f)
+    os.replace(path + ".new", path)
+
+
+def same_issue(a, b):
+    return abs(a["t_toe"] - b["t_toe"]) < 1 and a.get("aode") == b.get("aode")
+
+
+def chip_ephemeris():
+    try:
+        return ge.load(os.path.join(STATE, "chip.rnx"))
+    except (OSError, StopIteration, ValueError):
+        return {}
+
+
+def add_ephemeris(eph, prn, e):
+    """add e to eph[prn] unless that issue is there; True if it was new"""
+    l = eph.setdefault(prn, [])
+    if any(x["iode"] == e["iode"] and x["toe"] == e["toe"] for x in l):
+        return False
+    l.append(e)
+    return True
+
+
+def save_chip_ephemeris(new):
+    """keep the chip's ephemerides of the last EPH_MAX_AGE in STATE/chip.rnx"""
+    now = ge.gps_seconds(datetime.datetime.now(datetime.timezone.utc))
+    keep = chip_ephemeris()
+    for prn, e in new:
+        add_ephemeris(keep, prn, e)
+    path = os.path.join(STATE, "chip.rnx")
+    with open(path + ".new", "w") as f:
+        f.write("     3.05           N: GNSS NAV DATA    G: GPS              RINEX VERSION / TYPE\n"
+                "titan-gnss-open     from the chip's 2B subframes            PGM / RUN BY / DATE\n"
+                "                                                            END OF HEADER\n")
+        for prn, l in sorted(keep.items()):
+            for e in l:
+                if abs(now - e["t_toe"]) < EPH_MAX_AGE:
+                    f.write(navsub.rinex(prn, e) + "\n")
+    os.replace(path + ".new", path)
+
+
+def position():
+    try:
+        lat, lon = map(float, open(os.path.join(STATE, "position")).read().split()[:2])
+        return lat, lon
+    except (OSError, ValueError):
+        return None
+
+
+def save_position(lat, lon):
+    path = os.path.join(STATE, "position")
+    with open(path + ".new", "w") as f:
+        f.write("%.6f %.6f\n" % (lat, lon))
+    os.replace(path + ".new", path)
+
+
+def nmea(body):
+    c = 0
+    for ch in body:
+        c ^= ord(ch)
+    return "$%s*%02X\r\n" % (body, c)
+
+
+# NMEA's satellite numbers, as gpsd 3.22 reads them: GPS its PRN, GLONASS
+# 64 + its slot, BeiDou 200 + its PRN under the BD talker (33-64 would be
+# SBAS). It has no number for BeiDou 38 and up: those stay out of GSV and
+# GSA (they still count in GGA and in the DOP).
+TALKER = {"G": "GP", "R": "GL", "C": "BD"}
+SYSTEM_ID = {"G": 1, "R": 2, "C": 4}     # GSA's system id (NMEA 4.11)
+
+
+def nmea_sv(key):
+    if key[0] == "C":
+        return 200 + key[1] if key[1] <= 37 else None
+    return key[1] + 64 if key[0] == "R" else key[1]
+
+
+def sky(eph, t, rx, lat, lon):
+    """{key: (elevation, azimuth deg)} of the satellites above the horizon"""
+    out = {}
+    for key, l in eph.items():
+        e = ge.nearest(l, t)
+        if abs(t - e["t_toe"]) > EPH_MAX_AGE:
+            continue
+        s = ge.position_any(e, t)
+        x, y, z = sf.enu([s[k] - rx[k] for k in range(3)], lat, lon)
+        el = math.degrees(math.atan2(z, math.hypot(x, y)))
+        if el > 0:
+            out[key] = (el, math.degrees(math.atan2(x, y)) % 360)
+    return out
+
+
+def dops(view, used):
+    """(PDOP, HDOP, VDOP) of the satellites in the fix, with a clock unknown
+    for each constellation as in the solution; None if they can't say. The
+    geometry of one moment: the fix spans WINDOW s, but the satellites move
+    little in that time."""
+    sats = [view[k] for k in used if k in view]
+    systems = sorted({k[0] for k in used if k in view})
+    n = 3 + len(systems)
+    if len(sats) < n:
+        return None
+    H = []
+    for k in used:
+        if k in view:
+            el, az = map(math.radians, view[k])
+            H.append([-math.cos(el) * math.sin(az), -math.cos(el) * math.cos(az), -math.sin(el)]
+                     + [1.0 if k[0] == sy else 0.0 for sy in systems])
+    A = [[sum(r[i] * r[j] for r in H) for j in range(n)] for i in range(n)]
+    q = [sf.gauss(A, [1.0 if r == i else 0.0 for r in range(n)])[i] for i in range(3)]
+    if min(q) <= 0:
+        return None
+    return math.sqrt(sum(q)), math.sqrt(q[0] + q[1]), math.sqrt(q[2])
+
+
+def sky_nmea(view, heard, used, dop, now):
+    """GSA (mode 3 with satellites in the fix, else 1) and GSV sentences"""
+    out = []
+    d = ["%.1f" % x for x in dop] if dop else ["", "", ""]
+    for sy in "GRC":
+        sv = sorted(n for n in map(nmea_sv, (k for k in used if k[0] == sy)) if n)[:12]
+        if sv or (sy == "G" and not used):
+            out.append(nmea("GNGSA,A,%d,%s,%s,%d" % (
+                3 if used else 1, ",".join(["%d" % x for x in sv] + [""] * (12 - len(sv))),
+                ",".join(d), SYSTEM_ID[sy])))
+    for sy in "GRC":
+        sats = sorted((nmea_sv(k), k) for k in view if k[0] == sy and nmea_sv(k))
+        pages = [sats[i:i + 4] for i in range(0, len(sats), 4)]
+        for i, page in enumerate(pages):
+            f = []
+            for sv, k in page:
+                cn0, t = heard.get(k, (None, 0.0))
+                el, az = view[k]
+                f.append("%02d,%02d,%03d,%s" % (sv, round(el), round(az) % 360,
+                                          "%02d" % cn0 if cn0 and now - t < SNR_AGE else ""))
+            out.append(nmea("%sGSV,%d,%d,%02d,%s" % (TALKER[sy], len(pages), i + 1, len(sats),
+                                                       ",".join(f))))
+    return "".join(out)
+
+
+def send_fix(sock, lat, lon, h, nsat, utc, hdop, extra="", speed=0.0, course=0.0):
+    """GGA and RMC (speed m/s, course degrees true) to gpsd"""
+    def dm(v, deg_digits):
+        a = abs(v)
+        d = int(a)
+        return "%0*d%07.4f" % (deg_digits, d, (a - d) * 60)
+    t = utc.strftime("%H%M%S.") + "%02d" % (utc.microsecond // 10000)
+    ns, ew = "N" if lat >= 0 else "S", "E" if lon >= 0 else "W"
+    gga = nmea("GPGGA,%s,%s,%s,%s,%s,1,%02d,%.1f,%.1f,M,0.0,M,," % (
+        t, dm(lat, 2), ns, dm(lon, 3), ew, nsat, hdop, h))
+    rmc = nmea("GPRMC,%s,A,%s,%s,%s,%s,%.1f,%.1f,%s,,,A" % (
+        t, dm(lat, 2), ns, dm(lon, 3), ew, speed * 1.943844, course, utc.strftime("%d%m%y")))
+    sock.sendto((gga + extra + rmc).encode(), GPSD)
+
+
+def session(eph, tier, lat, lon, sock, clock):
+    """one probe session with the clock frame of session.CLOCKS[clock]; returns (lines
+    from the chip, fixes, tracked records) when it ends, which is after NO_TRACK s if
+    no satellite is tracked by then. With tier
+    "search" its orbits only aim the receiver: fixes wait for what the chip decodes."""
+    rx = ge.ecef(lat, lon, 0.0)
+    # GLONASS and BeiDou search assignments from the same file too: replayed
+    # from the capture, they point at the wrong Doppler and hardly acquire
+    try:
+        gnss = ge.load_gnss(os.path.join(STATE, "brdc.rnx"))
+        if tier == "search":        # GLONASS's orbit data doesn't extrapolate this far
+            gnss = {k: l for k, l in gnss.items() if k[0] != "R"}
+    except (OSError, ValueError, StopIteration):
+        gnss = None
+    if gnss is None and chip_gnss():
+        gnss = {}                           # offline: the chip's own ephemerides
+    if gnss is not None:
+        for prn, l in eph.items():          # the chip's GPS issues too (ephemeris())
+            for e in l:
+                add_ephemeris(gnss, ("G", prn), e)
+        for key, l in chip_gnss().items():   # BeiDou and GLONASS from the chip
+            for e in l:
+                if not any(same_issue(x, e) for x in gnss.get(key, [])):
+                    gnss.setdefault(key, []).append(e)
+    # The session is generated as it goes (session.py: setup and clock frames; own02:
+    # the 02/03 for the satellites above the horizon at each moment) and written to the
+    # probe CHUNK s at a time, LEAD s ahead: no libmnl capture, and no set length.
+    table = gnss if gnss is not None else {("G", prn): l for prn, l in eph.items()}
+    p = subprocess.Popen([PROBE, "-"], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                         stderr=subprocess.PIPE, text=True, bufsize=1, start_new_session=True)
+    start = time.time()
+    t_start = t_script = ge.gps_seconds(datetime.datetime.fromtimestamp(start, datetime.timezone.utc))
+    status("starting", orbit=tier)
+    # TITAN_GNSS_RECORD=DIR keeps the probe's lines there (a "start" line with the
+    # session's start time first) to replay with tools/gnss/replay.py. They say where
+    # the phone was: off unless asked, and never to be copied into a repository.
+    rec = None
+    if os.environ.get("TITAN_GNSS_RECORD"):
+        try:
+            rec = open(os.path.join(os.environ["TITAN_GNSS_RECORD"], "session-%d.log" % start), "w")
+            rec.write("start %s\n" % datetime.datetime.fromtimestamp(
+                start, datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%f"))
+        except OSError:
+            rec = None
+
+    following = {}          # (constellation byte, 02 satellite byte) -> (time, full lock) of its last tracked record
+    steer = {"lock_t": {}, "last_lock": {}, "dev": {}, "res": collections.deque()}
+    locks = {"keys": set(), "burst": collections.defaultdict(set), "most": 0, "cn0": [], "t": 0.0}
+    cache = {}
+    b_base = session_gen.CLOCKS[clock][1]
+    drift = {"now": 0.0, "target": 0.0, "applied": 0.0, "t": time.time()}  # the clock loop: measured, robust, slewed (Hz)
+
+    def drift_applied():
+        """the drift the followers use now: the robust estimate, slewed"""
+        now = time.time()
+        step = DRIFT_SLEW * max(0.0, now - drift["t"])
+        drift["t"] = now
+        d = drift["target"] - drift["applied"]
+        drift["applied"] += max(-step, min(step, d))
+        return drift["applied"]
+    step_at, step_hz = (float(B_STEP.split(":")[0]), float(B_STEP.split(":")[1])) if ":" in B_STEP else (None, 0.0)
+
+    def clock_b():
+        """the B value for the cycle being written now"""
+        b = b_base + max(-DRIFT_MAX, min(DRIFT_MAX, DRIFT_GAIN * drift_applied()))
+        if step_at is not None and time.time() - start > step_at:
+            b += step_hz
+        return b
+
+    aim = {"c": load_aim(clock), "credits": [], "hist": [], "last_lock": time.time(),
+           "phase": 0, "t_phase": time.time(), "locked": set(), "seen": {}}
+
+    def aim_drift(at):
+        """what the tuner adds to the base term at time `at`: the warm-up ramp and
+        the measured drift"""
+        age = max(0.0, min(at - start, AIM_RAMP_SECS))
+        return AIM_RAMP * age / 60.0 + max(-DRIFT_MAX, min(DRIFT_MAX, AIM_GAIN * drift_applied()))
+
+    def aim_now(now):
+        """(GPS search offset Hz, window Hz or None) for the piece written now"""
+        if not AIM or clock not in AIM_START or clock == "preloader":
+            return -150.0, None
+        if AIM_LEARN and now - aim["last_lock"] > AIM_QUIET:
+            if now - aim["t_phase"] > AIM_STEP:
+                aim["phase"], aim["t_phase"] = (aim["phase"] + 1) % len(AIM_DITHER), now
+        else:
+            aim["phase"] = 0
+        base = aim["c"] + AIM_DITHER[aim["phase"]]
+        aim["hist"] = aim["hist"][-120:] + [(now + LEAD, base)]
+        return base + aim_drift(now + LEAD), AIM_WINDOW
+
+    def aim_common(now):
+        """GLONASS's and BeiDou's search offset: libmnl aims all three constellations
+        with one common term (gnss-chip.md); own02 scales it to their carriers by the
+        clock profile's ppm. Undithered: their windows stay the template's 512 Hz"""
+        if not AIM or clock == "preloader":
+            return -150.0
+        return round(aim["c"] + aim_drift(now + LEAD))
+
+    def steer_now(now):
+        """{(constellation byte, 02 satellite byte): (shift Hz, window Hz)} for the
+        piece written now (STEER)"""
+        out = {}
+        if STEER == "narrow":
+            for k, t_ in list(steer["last_lock"].items()):
+                if now - t_ > STEER_LOST:
+                    steer["last_lock"].pop(k, None)
+                    steer["lock_t"].pop(k, None)
+                    continue
+                age = now + LEAD - steer["lock_t"].get(k, now)
+                out[k] = (0.0, next((w for a, w in NARROW if age < a), NARROW_LAST))
+        elif STEER == "recentre":
+            for sb, l in list(steer["dev"].items()):
+                if l and now - l[-1][0] < RECENTRE_AGE:
+                    out[(0x01, sb)] = (statistics.median(d for _, d in l), None)
+        return out
+
+    def steer_record(pl, r, ms):
+        """a 29 record (any layout) for the steering and the lock counts"""
+        now = time.time()
+        ik = (r["sat"], ms // 60000)
+        if ik not in ident:
+            ident[ik] = sf.identify(r["sat"], solve_eph, t_start + ms / 1000, seed, lat, lon)
+        key = ident[ik]
+        if key is None:
+            return
+        con = {"G": 0x01, "R": 0x10, "C": 0x20}[key[0]]
+        sb = r["sat"][1] if key[0] == "R" else key[1]
+        locked = pl[7] in (0x51, 0x61)          # 0251, 0261 and the brief x951, x161...
+        if locked:
+            steer["last_lock"][(con, sb)] = now
+            steer["lock_t"].setdefault((con, sb), now)
+            if pl[6:8] in LOCKED:
+                locks["keys"].add(key)
+                locks["burst"][ms // 1000].add(key)
+                locks["cn0"].append(r["cn0"])
+        if STEER == "recentre" and key[0] == "G" and key in solve_eph and \
+                (locked or pl[7] in (0x00, 0x11, 0x19)):
+            t = t_start + ms / 1000
+            try:
+                g, _ = ge.look_any(ge.nearest(solve_eph[key], t), t, seed, *sf.ecef_latlon(seed))
+            except (KeyError, ValueError, ArithmeticError, IndexError):
+                return
+            res = steer["res"]
+            res.append((now, r["doppler"] - g))
+            while res and now - res[0][0] > 10:
+                res.popleft()
+            med = statistics.median(x for _, x in res)
+            l = steer["dev"].setdefault(sb, [])
+            l.append((now, r["doppler"] - g - med))
+            del l[:-RECENTRE_N]
+        if now - locks["t"] > STATS_EVERY:
+            locks["t"] = now
+            for b in [b for b in locks["burst"] if b < ms // 1000 - 2]:
+                locks["most"] = max(locks["most"], len(locks["burst"].pop(b)))
+            say("locks (steer %s): %s; most at once %d; locked C/N0 median %s (%d records)" % (
+                STEER, " ".join(sorted("%s%d" % k for k in locks["keys"])) or "-", locks["most"],
+                "%.0f" % statistics.median(locks["cn0"]) if locks["cn0"] else "-", len(locks["cn0"])))
+
+    def aim_hold(now):
+        """(GPS satellites locked in the last AIM_RELOCK s, the undithered term): a
+        dither step of 80 Hz would put a locked satellite at the edge of its 101 Hz
+        window, and live sessions lost them after ~2 minutes of dithering"""
+        if not AIM or clock == "preloader":
+            return None
+        sats = {k[1] for k, t_ in aim["seen"].items() if now - t_ < AIM_RELOCK}
+        return (sats, round(aim["c"] + aim_drift(now + LEAD))) if sats else None
+
+    def aim_credit(key, now):
+        """a GPS satellite's lock, its first or after AIM_RELOCK s lost: credit the
+        base term its search had"""
+        aim["locked"].add(key)
+        aim["last_lock"] = now
+        was = [o for t_, o in aim["hist"] if t_ <= now - AIM_LAG]
+        if not was:
+            return
+        aim["credits"].append(was[-1])
+        if AIM_LEARN and len(aim["credits"]) >= AIM_MIN:
+            c0 = AIM_START[clock]
+            aim["c"] = max(c0 - AIM_SPAN, min(c0 + AIM_SPAN, statistics.median(aim["credits"])))
+            save_aim(clock, aim["c"])       # now: Location off ends the daemon without a goodbye
+        say("aim: G%d locked, searched at base %+.0f Hz (+%.0f drift); base %+.0f Hz from %d locks" % (
+            key[1], was[-1], aim_drift(now), aim["c"], len(aim["credits"])))
+
+    def feed():
+        buf, k = [], 0
+        try:
+            for T, lines in session_gen.cycles(clock=clock, clock_b=clock_b):
+                if T >= (k + 1) * CHUNK * 1000:
+                    # a copy: the session adds the chip's ephemerides to the table meanwhile
+                    now = time.time()
+                    off, window = aim_now(now)
+                    out, _, up = own02.regenerate(buf, ge, eph, dict(table), rx, lat, lon, t_script,
+                                                  offset=aim_common(now), gps_offset=round(off),
+                                                  per_sat=steer_now(now), gps_window=window, gps_hold=aim_hold(now),
+                                                  clock_ppm=session_gen.CLOCKS[clock][3], cache=cache,
+                                                  tracked={sat: lock for sat, (t, lock) in list(following.items())
+                                                           if now - t < TRACK_AGE} if TRACK else None)
+                    if k == 0:
+                        say("session: %s clock, %d satellites to search%s" % (
+                            clock, up, ", aimed with old orbits" if tier == "search" else ""))
+                    p.stdin.write("\n".join(out) + "\n")
+                    p.stdin.flush()
+                    buf, k = [], k + 1
+                    while p.poll() is None and time.time() < start + k * CHUNK - LEAD:
+                        time.sleep(0.05)
+                    if p.poll() is not None or T > SESSION_MAX * 1000:
+                        break
+                buf += lines
+        except (OSError, ValueError) as e:              # the probe has gone
+            pass
+        except Exception as e:                          # a piece that can't be made ends the session
+            where = traceback.extract_tb(e.__traceback__)[-1]
+            say("the session's script failed: %s at %s:%d" % (
+                type(e).__name__, os.path.basename(where.filename), where.lineno))
+        finally:
+            try:
+                p.stdin.close()                         # the probe ends at the end of its script
+            except OSError:
+                pass
+    threading.Thread(target=feed, daemon=True).start()
+
+    def refresh():
+        """new orbits into the running session's table, when the file gets old"""
+        path = os.path.join(STATE, "brdc.rnx")
+        while p.poll() is None:
+            time.sleep(60)
+            try:
+                if time.time() - os.path.getmtime(path) < EPH_REFRESH or not fetch_orbits(path):
+                    continue
+                for key, l in ge.load_gnss(path).items():
+                    for e in l:
+                        if not any(same_issue(x, e) for x in table.get(key, [])):
+                            table.setdefault(key, []).append(e)
+            except Exception as e:
+                say("orbits could not be renewed: %s" % type(e).__name__)
+    if gnss is not None and tier != "search":
+        threading.Thread(target=refresh, daemon=True).start()
+    # its stderr is read as it comes, so a full pipe can't stop it; and nothing from the chip
+    # for SILENCE s ends the session, or this would wait for ever
+    tail = collections.deque(maxlen=20)
+    threading.Thread(target=lambda: tail.extend(p.stderr), daemon=True).start()
+    alive = [time.time()]
+
+    def watchdog():
+        while p.poll() is None:
+            if time.time() - alive[0] > SILENCE:
+                say("nothing from the chip for %d s: starting over" % SILENCE)
+                try:
+                    os.killpg(p.pid, signal.SIGKILL)    # all of it, or the pipe stays open
+                except OSError:
+                    pass
+                return
+            time.sleep(2)
+    threading.Thread(target=watchdog, daemon=True).start()
+    lines_seen = 0
+    tracked = 0             # 29 records of a tracked satellite
+    last_tracked = time.time()
+    clock_err = 0.0         # the time error the last full fix found, s
+    trusted = clock_synced()
+    batches = {}            # (constellation, batch bytes, ms // 400) -> (ms, [(key, m)])
+    merged = {}             # (constellation, ms // 400) -> the same, moved to one instant (sf.tag_shift)
+    ident = {}              # (record's satellite, minute) -> ephemeris key
+    solve_eph = gnss or {("G", prn): l for prn, l in eph.items()}
+    if tier == "search":            # only what the chip has decoded, recently
+        solve_eph = {}
+        when = ge.gps_seconds(datetime.datetime.now(datetime.timezone.utc))
+        for prn, l in chip_ephemeris().items():
+            for e in l:
+                if abs(when - e["t_toe"]) < EPH_MAX_AGE:
+                    add_ephemeris(solve_eph, ("G", prn), e)
+        for key, l in chip_gnss().items():
+            solve_eph.setdefault(key, []).extend(l)
+    last_fix = time.time()
+    last_try = 0.0
+    fixes = 0
+    seed = rx
+    nav = []                # the session's 2B lines (navigation subframes)
+    nav_cr = []             # its 3B and 4B lines (GLONASS strings, BeiDou subframes)
+    heard = {}              # key -> (C/N0 dB-Hz, time) of the satellites tracked
+    view, sky_t = {}, 0.0   # sky(), and when
+    first_res = {}          # key -> [residuals of its first seconds in full lock]
+    recent_dd = {}          # key -> (time, residual less its first ones)
+    last_drift_log = 0.0
+    cache_cr = chip_gnss()
+    chip = chip_ephemeris() # what the chip has sent before (STATE/chip.rnx)
+    def nav_frame(line, f):
+        """a navigation frame: 3B and 4B, or 2B"""
+        if f[1] in ("3b", "4b"):
+            nav_cr.append(line)
+            raw = bytes.fromhex(f[3])
+            done_set = (f[1] == "4b" and navsub.decode_bds(raw)[1] == 3) or \
+                (f[1] == "3b" and navsub.decode_glo(raw)[1] == 4)
+            if done_set:
+                found = navsub.bds_from_lines(nav_cr) if f[1] == "4b" else \
+                    navsub.glo_from_lines(nav_cr, t_start)
+                fresh = []
+                for key, l in found.items():
+                    for e in l:
+                        if not any(same_issue(x, e) for x in cache_cr.get(key, [])):
+                            cache_cr.setdefault(key, []).append(e)
+                            fresh.append(key)
+                        if gnss is not None and not any(same_issue(x, e) for x in solve_eph.get(key, [])):
+                            solve_eph.setdefault(key, []).append(e)
+                if fresh:
+                    save_chip_gnss(cache_cr)
+                    say("ephemeris from the chip: %s" % " ".join("%s%02d" % k for k in fresh))
+            return
+        nav.append(line)
+        prn_, sfid, sv_status, words = navsub.decode(bytes.fromhex(f[3]))
+        if sfid == 4 and not sv_status:             # page 18: the ionosphere model
+            k = navsub.iono(words)
+            if k and k != sf.IONO:
+                sf.IONO = k
+                save_iono(k)
+                say("ionosphere coefficients from the chip")
+        if sfid == 3:                               # a subframe 3 may complete a set
+            fresh, new = [], []
+            for prn, l in navsub.from_lines(nav, t_start).items():
+                for e in l:
+                    if add_ephemeris(chip, prn, e):             # cache every issue
+                        fresh.append((prn, e))
+                    if add_ephemeris(eph, prn, e) or tier == "search":   # and use the ones we lacked
+                        if add_ephemeris(solve_eph, ("G", prn), e):
+                            new.append(prn)
+            if fresh:
+                save_chip_ephemeris(fresh)
+                say("ephemeris from the chip: %s%s" % (
+                    " ".join("G%02d" % prn for prn, _ in fresh),
+                    " (new to this session: %s)" % " ".join("G%02d" % n for n in new) if new else ""))
+
+    reported = [0.0]
+
+    def report(now):
+        hearing = sum(1 for cn0, t in heard.values() if cn0 and now - t < SNR_AGE)
+        strong = sum(1 for cn0, t in heard.values() if cn0 and cn0 >= MIN_CN0 and now - t < SNR_AGE)
+        status("fix" if now - last_fix < 2 * EVERY + 3 and fixes else "tracking" if hearing else "searching",
+               orbit=tier, heard=hearing, strong=strong, above=len(view), fixes=fixes,
+               orbits=len(solve_eph))
+
+    for line in p.stdout:
+        alive[0] = time.time()
+        lines_seen += 1
+        if rec:
+            rec.write(line)
+        if alive[0] - reported[0] > 5:      # the chip is talking, whether or not it hears anyone
+            reported[0] = alive[0]
+            report(alive[0])
+        f = line.split()
+        if len(f) == 4 and f[1] in ("3b", "4b", "2b"):
+            try:                # one bad frame is no reason to lose the session
+                nav_frame(line, f)
+            except (ValueError, IndexError, KeyError, ArithmeticError) as e:
+                say("a navigation frame could not be read: %s" % type(e).__name__)
+            continue
+        if len(f) != 4 or f[1] != "29":
+            continue
+        try:
+            pl = bytes.fromhex(f[3])
+            r = mm.record(pl)
+        except (ValueError, IndexError, KeyError):
+            continue
+        if r and r["cn0"] >= TRACK_CN0:
+            try:
+                steer_record(pl, r, int(f[0]))
+            except (ValueError, IndexError, KeyError, ArithmeticError, statistics.StatisticsError) as e:
+                say("steering: %s" % type(e).__name__)
+        if not r or pl[5] != 0xA0 or r["cn0"] < TRACK_CN0:
+            quiet_for = time.time() - (last_tracked if tracked >= TRACK_MIN else start)
+            if quiet_for > (LOST if tracked >= TRACK_MIN else NO_TRACK):
+                say("nothing tracked for %d s with the %s clock" % (quiet_for, clock))
+                tracked = 0                 # the other clock next
+                try:
+                    os.killpg(p.pid, signal.SIGKILL)
+                except OSError:
+                    pass
+                break
+            continue
+        tracked += 1
+        last_tracked = time.time()
+        if r["sat"][0] != "G" and not gnss:
+            continue
+        ms = int(f[0])
+        # GPS, GLONASS and BeiDou: each batch is one constellation's, with
+        # its own clock bias in the solution
+        ik = (r["sat"], ms // 60000)
+        if ik not in ident:
+            ident[ik] = sf.identify(r["sat"], solve_eph, t_start + ms / 1000, seed, lat, lon)
+        key = ident[ik]
+        if key is None:
+            continue
+        now = time.time()
+        heard[key] = (r["cn0"], now)        # weak ones too: they're in the sky view
+        if pl[6:8] == b"\x02\x61" and r["cn0"] >= MIN_CN0 and key in solve_eph:
+            # the clock loop: this satellite's Doppler error, against its own first seconds
+            try:
+                e = ge.nearest(solve_eph[key], t_start + ms / 1000)
+                pred, _ = ge.look_any(e, t_start + ms / 1000, seed, *sf.ecef_latlon(seed))
+                res = (r["doppler"] - pred) * 1575.42e6 / e["freq"] if "freq" in e else r["doppler"] - pred
+            except (KeyError, ValueError, ArithmeticError, IndexError):
+                res = None
+            if res is not None:
+                f = first_res.setdefault(key, [])
+                if len(f) < 6:
+                    f.append(res)
+                else:
+                    recent_dd[key] = (now, res - statistics.median(f))
+                ds = [d for t_, d in recent_dd.values() if now - t_ < 3]
+                if ds:
+                    drift["now"] = statistics.median(ds)
+                    if len(ds) >= DRIFT_MIN_SATS:
+                        drift["target"] = max(-DRIFT_CLAMP, min(DRIFT_CLAMP, drift["now"]))
+                if now - last_drift_log > DRIFT_LOG and ds:
+                    last_drift_log = now
+                    say("clock: drift %+.0f Hz from %d satellites (following %+.0f), B %d Hz, t %.0f s" % (
+                        drift["now"], len(ds), drift["applied"], clock_b(), now - start))
+        # once in full lock, the 02 frames take the track form for it from the next
+        # second on (feed); a satellite only detected (layout A0 too) keeps searching
+        if pl[6:8] in LOCKED or not AIM:
+            following[({"G": 0x01, "R": 0x10, "C": 0x20}[key[0]], r["sat"][1] if key[0] == "R" else key[1])] = (
+                now, pl[6:8] == b"\x02\x61")
+            if AIM and key[0] == "G":
+                if key not in aim["locked"] or now - aim["seen"].get(key, now) > AIM_RELOCK:
+                    aim_credit(key, now)
+                aim["seen"][key] = now
+        # Into the fix: with AIM, only records in full lock (a detection's code phase is
+        # meaningless and put fixes tens of km off). Bytes 20-25 are the measurement
+        # time in 1/128 ms (sf.tag_shift): records share a clock bias only with the
+        # same tag, so a batch is one tag's records. (Batched on bytes 20-24 from
+        # 2026-11-13, when byte 25 looked like flag bits: with 15 satellites locked
+        # that mixed channels measured 64 chips apart and gave no fix, or one 124 km
+        # off, 2026-11-14.) `merged` has each burst's GPS records in one batch, moved
+        # to one instant by their tags: 49 m median against 24 m on a strong
+        # recording, so it is only the fallback, for a sky where equal tags are few.
+        if (pl[6:8] in LOCKED and r["cn0"] >= FIX_CN0) if AIM else r["cn0"] >= MIN_CN0:
+            m = r["codephase"] / r["chips"] * sf.MS
+            ms0, l = batches.setdefault((r["sat"][0], pl[20:26] if AIM else pl[20:27], ms // 400), (ms, []))
+            if key not in [x[0] for x in l]:
+                l.append((key, m))
+            if AIM and r["sat"][0] == "G":
+                ms0, l = merged.setdefault((r["sat"][0], ms // 400), (ms, []))
+                if key not in [x[0] for x in l]:
+                    l.append((key, (m + sf.tag_shift(pl)) % sf.MS))
+        if now - last_try < EVERY:
+            continue
+        last_try = now
+        report(now)
+        if now - sky_t > SKY_EVERY:
+            view = sky(solve_eph, t_start + ms / 1000, seed, *sf.ecef_latlon(seed))
+            sky_t = now
+        for d in (batches, merged):
+            for k in [k for k, (b_ms, _) in d.items() if ms - b_ms > WINDOW * 1000]:
+                del d[k]
+        # the fix rule (snapfix.fix_from): five satellites over the window, or, while
+        # there are only four, a rough fix with the height and the clock held
+        try:
+            got = None
+            for which in (batches, merged):     # a full fix from either before a quick one
+                g = sf.fix_from(which, ms, t_start, solve_eph, seed, window=WINDOW, height=HEIGHT,
+                                quick=trusted, clock=clock_err, motion=True, min_batch=FIX_MIN_BATCH,
+                                max_dt=sf.MAX_DT if trusted else None)
+                if g is not None and (got is None or g[4] == "full"):
+                    got = g
+                if got is not None and got[4] == "full":
+                    break
+        except (ValueError, ArithmeticError, KeyError, IndexError) as e:
+            say("a fix could not be solved: %s" % type(e).__name__)
+            continue
+        finally:
+            took = time.time() - now
+            if took > SLOW_FIX:
+                say("a fix took %.1f s to solve (%d batches)" % (took, len(batches)))
+        if got is None:
+            sock.sendto(sky_nmea(view, heard, (), None, now).encode(), GPSD)
+            if now - last_fix > 60 and fixes == 0 and ms > 90000:
+                recent = [(t_start + b_ms / 1000, l) for b_ms, l in batches.values()
+                          if ms - b_ms < WINDOW * 1000 and len(l) >= FIX_MIN_BATCH]
+                say("no fix after %d s: %d batches in the window, %d times with 3+ equations, "
+                    "%d satellites counted (%s)%s" % (
+                    ms // 1000, len(recent), sf.epochs(recent), sf.counted(recent),
+                    " ".join(sorted({"%s%d" % k for _, l in recent for k, _ in l})) or "-",
+                    "" if trusted else "; clock not synced: no quick fix"))
+                last_fix = now
+            continue
+        fx, used, rms, in_fix, kind, dt, vel = got
+        speed = course = 0.0
+        if vel:                             # moving: the fix is at the newest batch, with its velocity
+            east, north, _ = sf.enu_basis(fx)
+            ve = sum(east[i] * vel[i] for i in range(3))
+            vn = sum(north[i] * vel[i] for i in range(3))
+            speed, course = math.hypot(ve, vn), math.degrees(math.atan2(ve, vn)) % 360
+        if kind == "full":
+            clock_err = dt
+        flat, flon = sf.ecef_latlon(fx)
+        h = math.sqrt(sum(x * x for x in fx)) - math.sqrt(sum(x * x for x in ge.ecef(flat, flon, 0)))
+        seed = fx
+        nsat = len(in_fix)
+        dop = dops(view, in_fix)
+        if dop and kind == "quick":         # rough: say so in the error estimate
+            dop = tuple(d * QUICK_DOP for d in dop)
+        send_fix(sock, flat, flon, h, nsat, datetime.datetime.now(datetime.timezone.utc),
+                 dop[1] if dop else QUICK_DOP if kind == "quick" else 1.0, sky_nmea(view, heard, in_fix, dop, now),
+                 speed=speed, course=course)
+        fixes += 1
+        last_fix = now
+        if fixes == 1:
+            say("first fix %.0f s into the session (%s)" % (ms / 1000, kind))
+        if fixes % 30 == 1:
+            if kind == "full":
+                save_position(flat, flon)
+            say("fix %d (%s%s): %d satellites, %d batches, residual rms %.0f m, time error %+.2f s" % (
+                fixes, kind, ", moving" if vel else "", nsat, used, rms, dt))
+    p.wait()
+    for l in list(tail):
+        if "giving up" in l or "not acknowledged" in l or "is Location off" in l or "read:" in l or "write:" in l:
+            say("probe:", l.strip())
+    if fixes:
+        flat, flon = sf.ecef_latlon(seed)
+        save_position(flat, flon)
+    if AIM_LEARN and len(aim["credits"]) >= AIM_MIN:
+        save_aim(clock, aim["c"])
+    say("session ended (%d fixes, GPS term %+.0f Hz)" % (fixes, aim["c"]))
+    return lines_seen, fixes, tracked
+
+
+def clock_synced():
+    """True while the kernel calls the phone's clock synchronised (set from the
+    network within the last hours): a rough fix holds the time error and needs it"""
+    try:
+        return ctypes.CDLL(None).adjtimex(ctypes.create_string_buffer(512)) != 5     # TIME_ERROR
+    except (OSError, AttributeError):
+        return False
+
+
+def rested():
+    """wait until REST s after the last session closed the receiver (this daemon's
+    or the one before a restart)"""
+    try:
+        wait = os.path.getmtime(CLOSED) + REST - time.time()
+    except OSError:
+        return
+    if 0 < wait <= REST:
+        time.sleep(wait)
+
+
+def closed():
+    try:
+        with open(CLOSED, "w"):
+            pass
+    except OSError:
+        pass
+
+
+def load_clock():
+    """the clock (session.CLOCKS) that last tracked a satellite; the modem's at first"""
+    try:
+        name = open(os.path.join(STATE, "clock")).read().strip()
+    except OSError:
+        name = ""
+    return name if name in session_gen.CLOCKS else "modem"
+
+
+def load_aim(clock):
+    """the GPS search term learned for this clock profile (AIM_START until then)"""
+    if not AIM_LEARN:
+        return AIM_START.get(clock, -150.0)
+    try:
+        c = float(open(os.path.join(STATE, "aim-" + clock)).read())
+        c0 = AIM_START.get(clock, -150.0)
+        return max(c0 - AIM_SPAN, min(c0 + AIM_SPAN, c))
+    except (OSError, ValueError):
+        return AIM_START.get(clock, -150.0)
+
+
+def save_aim(clock, c):
+    try:
+        with open(os.path.join(STATE, "aim-" + clock), "w") as f:
+            f.write("%.1f\n" % c)
+    except OSError:
+        pass
+
+
+def save_clock(name):
+    try:
+        with open(os.path.join(STATE, "clock"), "w") as f:
+            f.write(name + "\n")
+    except OSError:
+        pass
+
+
+def keep_awake():
+    """renew the wakelock until the daemon exits"""
+    while True:
+        try:
+            with open("/sys/power/wake_lock", "w") as f:
+                f.write("%s %d" % (WAKE_LOCK, WAKE_HOLD * 10 ** 9))
+        except OSError as e:
+            say("wake_lock: %s" % e)
+            return
+        time.sleep(WAKE_HOLD / 3)
+
+
+def release_wake_lock():
+    try:
+        with open("/sys/power/wake_unlock", "w") as f:
+            f.write(WAKE_LOCK)
+    except OSError:
+        pass
+
+
+def main():
+    os.makedirs(STATE, exist_ok=True)
+    signal.signal(signal.SIGTERM, lambda *a: sys.exit(0))      # so finally runs
+    threading.Thread(target=keep_awake, daemon=True).start()
+    load_iono()
+    sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    gap = GAP
+    clock = load_clock()
+    quiet = 0               # sessions in a row that tracked nothing
+    dead = 0                # sessions in a row the chip did not answer
+    while True:
+        if time.time() < EARLIEST:      # everything here is computed from the time
+            say("the clock has not been set: waiting")
+            status("no-clock")
+            time.sleep(30)
+            continue
+        pos = position()
+        if pos is None:
+            say("no %s/position (\"lat lon\", within some tens of km): waiting" % STATE)
+            status("no-position")
+            time.sleep(60)
+            continue
+        eph, tier = ephemeris()
+        if not eph:
+            say("no usable ephemeris (offline?): waiting")
+            status("no-orbits")
+            time.sleep(60)
+            continue
+        lines, fixes, tracked = 0, 0, 0
+        rested()
+        try:
+            lines, fixes, tracked = session(eph, tier, pos[0], pos[1], sock, clock)
+        except Exception as e:          # the daemon outlives a session's bug
+            where = traceback.extract_tb(e.__traceback__)[-1]
+            # the kind and the place only: a message could hold a position
+            say("session failed: %s at %s:%d" % (type(e).__name__, os.path.basename(where.filename), where.lineno))
+        finally:
+            subprocess.run(["pkill", "-x", os.path.basename(PROBE)[:15]], check=False)
+            closed()
+        if tracked >= TRACK_MIN:
+            if clock != load_clock():
+                save_clock(clock)
+            quiet = 0
+        elif lines > 0:             # the chip ran and tracked nothing: once more (some sessions
+            quiet += 1              # never measure), then the other clock, two sessions each
+            if quiet % 2 == 0:
+                names = list(session_gen.CLOCKS)
+                clock = names[(names.index(clock) + 1) % len(names)]
+        # a session that heard nothing: the chip needs longer, and must not be hammered;
+        # sessions that track nothing with either clock: longer pauses too
+        dead = dead + 1 if lines <= 0 else 0
+        gap = min(RETRY << (dead - 1), GAP_MAX) if dead else min(GAP << max(quiet - 1, 0), GAP_MAX)
+        status("restarting", wait=gap, chip_answered=lines > 0)
+        time.sleep(gap)
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except KeyboardInterrupt:
+        pass
+    finally:
+        closed()
+        release_wake_lock()
+        try:
+            os.unlink("/run/titan-gnss-open.status")
+        except OSError:
+            pass

@@ -1,0 +1,22 @@
+# Wi-Fi: the preferred uplink. DHCP for the address and default route; DNS
+# goes over Wi-Fi to the servers below (systemd-resolved).
+[Match]
+Name=wlan0
+
+[Network]
+DHCP=yes
+IPv6AcceptRA=yes
+# for now a fixed public resolver instead of the one DHCP offers
+DNS=8.8.8.8
+# send all DNS queries here (the default DNS route)
+Domains=~.
+DNSDefaultRoute=yes
+
+[DHCPv4]
+# lower metric = preferred; other uplinks must use a higher one
+RouteMetric=600
+UseDNS=no
+
+[IPv6AcceptRA]
+RouteMetric=600
+UseDNS=no

@@ -1,0 +1,133 @@
+#!/usr/bin/python3
+"""
+titan-storage-gui: USB drive for the Titan Pocket (GTK 4, titan_ui4).
+
+A switch that lends the microSD card (where Pictures lives) to the computer
+the phone is plugged into, as a USB drive; the state from
+titan-usb-storage, which does the work.
+"""
+import json
+import subprocess
+import sys
+
+import titan_ui4 as ui
+import titan_water4 as water
+from gi.repository import GLib, Gtk
+
+TOOL = "/usr/local/sbin/titan-usb-storage"
+STATE = "/run/titan-usb-storage/state"
+
+CSS = """
+.big { font-size: 26px; font-weight: bold; }
+.ok { color: #7BE07B; }
+.wait { color: #FFD24A; }
+.off { color: rgba(255, 255, 255, 0.78); }
+.key { font-size: 18px; color: rgba(255, 255, 255, 0.78); }
+.val { font-family: monospace; font-size: 20px; }
+.hint { font-size: 17px; color: rgba(255, 255, 255, 0.78); }
+"""
+
+TEXT = {
+    "local": ("On the phone", "off"),
+    "shared": ("Shared with the computer", "ok"),
+    "nocard": ("No card", "off"),
+    "busy": ("Busy", "wait"),
+}
+
+
+def gb(n):
+    return "—" if n is None else "%.1f GB" % (n / 1e9)
+
+
+class StorageApp(ui.AppWindow):
+    def __init__(self, app):
+        super().__init__(app, "USB drive", "Pictures on the microSD card")
+        ui.add_css(self.get_display(), CSS)
+        self.pending = None
+
+        page = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=12)
+        page.set_margin_bottom(18)
+        p = water.panel((4, 18, 4, 18))
+        self.switch = water.WaterCheck("Share with the computer",
+                                       "The computer sees the card as a drive")
+        self.switch.connect("toggled", self.on_switch)
+        p.inner.append(self.switch)
+        page.append(p)
+
+        p = water.panel((14, 18, 14, 18), spacing=8)
+        self.state = ui.label("", "big")
+        p.inner.append(self.state)
+        self.detail = ui.label("", "hint", wrap=True)
+        p.inner.append(self.detail)
+        grid = Gtk.Grid(column_spacing=16, row_spacing=6)
+        grid.set_margin_top(4)
+        self.vals = {}
+        for i, (key, name) in enumerate((("cable", "USB"), ("size", "Card"), ("free", "Free"))):
+            grid.attach(ui.label(name, "key"), 0, i, 1, 1)
+            v = ui.label("—", "val")
+            grid.attach(v, 1, i, 1, 1)
+            self.vals[key] = v
+        p.inner.append(grid)
+        page.append(p)
+
+        page.append(ui.label("While it's shared the computer has the card: photos and "
+                             "screenshots taken meanwhile are added to it when it comes "
+                             "back. Eject the drive on the computer before switching off.",
+                             "hint", wrap=True))
+        self.body.append(ui.scroll(page))
+
+        self.refresh()
+        GLib.timeout_add(500, self.refresh)
+
+    def read_state(self):
+        try:
+            with open(STATE) as f:
+                return json.load(f)
+        except (OSError, ValueError):
+            return None
+
+    def refresh(self):
+        st = self.read_state()
+        if st is None:
+            self.set_state("Not running", "off", "titan-usb-storage.service isn't running.")
+            self.switch.set_sensitive(False)
+            return True
+        state = st.get("state", "local")
+        text, css = TEXT.get(state, (state, "off"))
+        host = st.get("host", "")
+        detail = st.get("detail") or ""
+        if st.get("want") == "on" and state == "local":
+            text, css = "Waiting for the computer…", "wait"
+            if host != "configured":
+                detail = "Plug the phone into a computer"
+        self.set_state(text, css, detail)
+        self.vals["cable"].set_text({"configured": "computer connected",
+                                     "suspended": "computer asleep",
+                                     "not attached": "not plugged in"}.get(host, host or "—"))
+        self.vals["size"].set_text(gb(st.get("size")))
+        self.vals["free"].set_text(gb(st.get("free")) if state == "local" else "—")
+        self.switch.set_sensitive(state != "nocard")
+        if self.pending is None:
+            self.switch.set_active(state == "shared" or st.get("want") == "on")
+        return True
+
+    def set_state(self, text, css, detail):
+        self.state.set_text(text)
+        for c in ("ok", "wait", "off"):
+            self.state.remove_css_class(c)
+        self.state.add_css_class(css)
+        self.detail.set_text(detail)
+        self.detail.set_visible(bool(detail))
+
+    def on_switch(self, sw, on):
+        self.pending = subprocess.Popen([TOOL, "on" if on else "off"],
+                                        stdout=subprocess.DEVNULL)
+        GLib.child_watch_add(GLib.PRIORITY_DEFAULT, self.pending.pid, self.done)
+
+    def done(self, pid, status):
+        self.pending = None
+        self.refresh()
+
+
+if __name__ == "__main__":
+    sys.exit(ui.run("org.titanpocket.storage", StorageApp, lock="titan-storage"))

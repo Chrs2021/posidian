@@ -1,0 +1,359 @@
+#!/usr/bin/python3
+"""
+titan-battery-gui: Battery for the Titan Pocket (GTK 4, titan_ui4).
+
+The battery now (the OZ8806 gauge), a graph of its level over the last day
+or week, and the charge limit. The history is titan-charge's log
+(/var/log/titan-charge/YYYY-MM.csv: a line when the percentage changes, at
+plugging in and out, and every minute while plugged in); the graph shades
+when the screen was on and when the phone was plugged in. While the phone
+sleeps nothing is logged, so a drop that happened asleep shows at the next
+wake.
+
+The limit buttons run `titan-charge limit N` (100: none): at the limit
+charging stops and the phone runs from USB; it resumes 5 % below.
+"""
+import csv
+import glob
+import os
+import subprocess
+import sys
+import time
+from datetime import datetime
+
+import titan_ui4 as ui
+import titan_water4 as water
+import cairo  # noqa: E402
+import gi  # noqa: E402
+
+gi.require_version("PangoCairo", "1.0")
+from gi.repository import GLib, Gtk, Pango, PangoCairo  # noqa: E402
+
+GAUGE = "/sys/class/power_supply/oz8806-battery/"
+CHARGER_612 = "/sys/class/power_supply/mt6370-charger/"     # Linux 6.12
+LOG_DIR = "/var/log/titan-charge"
+TOOL = "/usr/local/bin/titan-charge"
+LIMITS = (80, 85, 90, 95, 100)
+CAPACITY_MAH = 4250
+GREEN = (0.48, 0.88, 0.48)
+ACCENT = (1.0, 0.82, 0.29)
+RED = (1.0, 0.42, 0.48)
+
+CSS = """
+.big { font-size: 46px; font-weight: bold; }
+.state { font-size: 20px; }
+.key { font-size: 16px; color: rgba(255, 255, 255, 0.78); }
+.val { font-family: monospace; font-size: 18px; }
+.hint { font-size: 15px; color: rgba(255, 255, 255, 0.78); }
+.head { font-size: 20px; font-weight: bold; }
+"""
+RANGES = (24, 24 * 7)
+
+
+def read(path, default=None):
+    try:
+        with open(path) as f:
+            return f.read().strip()
+    except OSError:
+        return default
+
+
+def read_int(path):
+    try:
+        return int(read(path))
+    except (TypeError, ValueError):
+        return None
+
+
+def fmt_hours(h):
+    if h is None or h <= 0 or h > 24 * 30:
+        return "—"
+    if h < 1:
+        return "%d min" % round(h * 60)
+    if h < 48:
+        return "%d h %02d min" % (int(h), round((h - int(h)) * 60) % 60)
+    return "%.1f days" % (h / 24)
+
+
+def load_history(since):
+    """[(t, percent, plugged, screen_on, mA)] from titan-charge's log."""
+    rows = []
+    for path in sorted(glob.glob(os.path.join(LOG_DIR, "*.csv"))):
+        try:
+            with open(path, newline="") as f:
+                for r in csv.DictReader(f):
+                    try:
+                        t = datetime.fromisoformat(r["time"]).timestamp()
+                    except (KeyError, ValueError):
+                        continue
+                    if t < since or not r.get("percent"):
+                        continue
+                    rows.append((t, int(r["percent"]), r.get("plugged") == "1",
+                                 r.get("screen") == "on",
+                                 int(r["current_mA"]) if r.get("current_mA") else None))
+        except OSError:
+            pass
+    rows.sort()
+    return rows
+
+
+def drain_rate(rows, now):
+    """% per hour on battery over the last 12 h of unplugged stretches."""
+    used, hours = 0.0, 0.0
+    since = now - 12 * 3600
+    run = None
+    for t, pct, plugged, _s, _ma in rows:
+        if t < since:
+            continue
+        if plugged:
+            run = None
+            continue
+        if run is not None:
+            t0, p0 = run
+            if pct <= p0:
+                used += p0 - pct
+                hours += (t - t0) / 3600
+        run = (t, pct)
+    return used / hours if hours > 0.5 and used > 0 else None
+
+
+class BatteryApp(ui.AppWindow):
+    def __init__(self, app):
+        super().__init__(app, "Battery", "")
+        ui.add_css(self.get_display(), CSS)
+        self.range_h = 24
+        self.rows = []
+
+        page = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=12)
+        page.set_margin_bottom(18)
+
+        # now
+        now = water.panel((12, 18, 12, 18))
+        line = Gtk.Box(spacing=16)
+        left = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
+        left.set_hexpand(True)
+        self.pct = ui.label("", "big")
+        left.append(self.pct)
+        self.state = ui.label("", "state")
+        left.append(self.state)
+        line.append(left)
+        grid = Gtk.Grid(column_spacing=14, row_spacing=4, valign=Gtk.Align.CENTER)
+        self.vals = {}
+        for i, (key, name) in enumerate((("est", "Estimate"), ("cur", "Current"),
+                                         ("volt", "Voltage"), ("temp", "Temperature"))):
+            grid.attach(ui.label(name, "key"), 0, i, 1, 1)
+            v = ui.label("—", "val")
+            grid.attach(v, 1, i, 1, 1)
+            self.vals[key] = v
+        line.append(grid)
+        now.inner.append(line)
+        page.append(now)
+
+        # the graph
+        gpanel = water.panel((10, 18, 12, 18), spacing=6)
+        bar = Gtk.Box(spacing=6)
+        title = ui.label("Battery level", "head")
+        title.set_hexpand(True)
+        bar.append(title)
+        self.range = ui.Choice(["24 h", "7 days"], height=42, size=16)
+        self.range.connect("changed", self.on_range)
+        bar.append(self.range)
+        gpanel.inner.append(bar)
+        self.graph = Gtk.DrawingArea()
+        self.graph.set_content_height(250)
+        self.graph.set_draw_func(self.draw_graph)
+        gpanel.inner.append(self.graph)
+        self.rate = ui.label("", "hint")
+        gpanel.inner.append(self.rate)
+        page.append(gpanel)
+
+        # the limit
+        lpanel = water.panel((10, 18, 12, 18), spacing=8)
+        lpanel.inner.append(ui.label("Charge limit", "head"))
+        self.limits = ui.Choice(["Off" if n == 100 else "%d %%" % n for n in LIMITS],
+                                expand=True, height=48, size=17)
+        self.limits.connect("changed", self.on_limit)
+        lpanel.inner.append(self.limits)
+        lpanel.inner.append(ui.label("Charging stops at the limit and the phone runs from USB; "
+                                     "it resumes 5 % below. Keeping the battery below full "
+                                     "makes it last longer.", "hint", wrap=True))
+        page.append(lpanel)
+        self.body.append(ui.scroll(page))
+
+        self.refresh_history()
+        self.refresh()
+        GLib.timeout_add_seconds(10, self.refresh)
+        GLib.timeout_add_seconds(60, self.refresh_history)
+
+    # ---- data ----
+
+    def limit(self):
+        try:
+            return max(50, min(100, int(read("/var/lib/titan-charge/limit", "100"))))
+        except ValueError:
+            return 100
+
+    def held(self):
+        """charging stopped at the limit (titan-charge): MediaTek's
+        cmd_discharging on 4.14, the charger's charge_behaviour on 6.12"""
+        if os.path.exists(CHARGER_612):
+            return "[inhibit-charge]" in read(CHARGER_612 + "charge_behaviour", "")
+        v = read("/proc/mtk_battery_cmd/current_cmd", "")
+        return len(v.split()) > 1 and v.split()[1] == "1"
+
+    def refresh_history(self):
+        self.rows = load_history(time.time() - 7 * 24 * 3600 - 3600)
+        rate = drain_rate(self.rows, time.time())
+        self.rate_pph = rate
+        self.rate.set_text("On battery: %.1f %% an hour (last 12 h)" % rate if rate
+                           else "On battery: not enough recent data for a rate yet")
+        self.graph.queue_draw()
+        return True
+
+    def refresh(self):
+        pct = read_int(GAUGE + "capacity")
+        status = read(GAUGE + "status", "")
+        ma = read_int(GAUGE + "current_now")
+        mv = read_int(GAUGE + "voltage_now")
+        temp = read_int(GAUGE + "temp")
+        plugged = read("/sys/class/power_supply/usb/online") == "1" or \
+            read("/sys/class/power_supply/ac/online") == "1" or \
+            read(CHARGER_612 + "online") == "1"
+        lim = self.limit()
+        held = self.held()
+        self.pct.set_text("—" if pct is None else "%d %%" % pct)
+        if plugged and held:
+            st, col = "Held at the %d %% limit" % lim, GREEN
+        elif plugged and (status == "Full" or (pct or 0) >= 100):
+            st, col = "Full", GREEN
+        elif plugged:
+            st, col = "Charging", ACCENT
+        else:
+            st, col = "On battery", (1, 1, 1)
+        self.state.set_markup('<span foreground="#%02x%02x%02x">%s</span>' % (
+            int(col[0] * 255), int(col[1] * 255), int(col[2] * 255), GLib.markup_escape_text(st)))
+        self.header.set_subtitle("Limit %s" % ("off" if lim >= 100 else "%d %%" % lim))
+        ma_v = None if ma is None else ma / 1000
+        self.vals["cur"].set_text("—" if ma_v is None else "%+d mA" % round(ma_v))
+        self.vals["volt"].set_text("—" if mv is None else "%.2f V" % (mv / 1e6))
+        self.vals["temp"].set_text("—" if temp is None else "%.1f °C" % (temp / 10))
+        # estimate: to full (or the limit) from the current; left from the rate
+        est = "—"
+        if plugged and held:
+            est = "holding"
+        elif plugged and not held and ma_v and ma_v > 20 and pct is not None:
+            target = min(lim, 100)
+            if pct < target:
+                est = fmt_hours((target - pct) / 100 * CAPACITY_MAH / ma_v) + " to %d %%" % target
+        elif not plugged and pct is not None and getattr(self, "rate_pph", None):
+            est = fmt_hours(pct / self.rate_pph) + " left"
+        self.vals["est"].set_text(est)
+        self.limits.set_selected(LIMITS.index(min(LIMITS, key=lambda n: abs(n - lim))))
+        return True
+
+    # ---- input ----
+
+    def on_range(self, choice, i):
+        self.range_h = RANGES[i]
+        self.graph.queue_draw()
+
+    def on_limit(self, choice, i):
+        subprocess.run([TOOL, "limit", str(LIMITS[i])], stdout=subprocess.DEVNULL)
+        self.refresh()
+
+    # ---- the graph ----
+
+    def text(self, cr, s, x, y, size, align=0.0, rgba=(1, 1, 1, 0.7)):
+        layout = PangoCairo.create_layout(cr)
+        layout.set_font_description(Pango.FontDescription("Sans %d" % size))
+        layout.set_text(s, -1)
+        w, h = layout.get_pixel_size()
+        cr.set_source_rgba(*rgba)
+        cr.move_to(x - w * align, y)
+        PangoCairo.show_layout(cr, layout)
+
+    def draw_graph(self, area, cr, W, H):
+        left, right, top, bottom = 70, 8, 8, 56   # below: time labels, two rows
+        gw, gh = W - left - right, H - top - bottom
+        now = time.time()
+        t0 = now - self.range_h * 3600
+        x = lambda t: left + (t - t0) / (now - t0) * gw
+        y = lambda p: top + (1 - p / 100) * gh
+        # grid
+        cr.set_line_width(1)
+        for p in (0, 25, 50, 75, 100):
+            cr.set_source_rgba(1, 1, 1, 0.12 if p % 50 else 0.22)
+            cr.move_to(left, y(p))
+            cr.line_to(left + gw, y(p))
+            cr.stroke()
+            self.text(cr, "%d" % p, left - 6, y(p) - 9, 11, align=1)
+        # time ticks: every 6 h for a day, every day for a week
+        step = 6 * 3600 if self.range_h <= 24 else 24 * 3600
+        lt = time.localtime(t0)
+        start = time.mktime((lt.tm_year, lt.tm_mon, lt.tm_mday, 0, 0, 0, 0, 0, -1))
+        tt = start
+        while tt <= now:
+            if tt >= t0:
+                cr.set_source_rgba(1, 1, 1, 0.10)
+                cr.move_to(x(tt), top)
+                cr.line_to(x(tt), top + gh)
+                cr.stroke()
+                lab = time.strftime("%H:%M" if self.range_h <= 24 else "%a", time.localtime(tt))
+                self.text(cr, lab, x(tt), top + gh + 4, 11, align=0.5)
+            tt += step
+        rows = [r for r in self.rows if r[0] >= t0 - 3600]
+        if not rows:
+            self.text(cr, "No history yet", left + gw / 2, top + gh / 2 - 10, 14, align=0.5)
+            return False
+        # two rows under the graph, as Android does: charging and screen on
+        row_y = {"Charging": top + gh + 22, "Screen on": top + gh + 38}
+        for name, ry in row_y.items():
+            cr.set_source_rgba(1, 1, 1, 0.07)
+            cr.rectangle(left, ry, gw, 9)
+            cr.fill()
+            self.text(cr, name, left - 6, ry - 3, 10, align=1, rgba=(1, 1, 1, 0.55))
+        for (ta, _pa, pl, sc, _m), (tb, _pb, _x, _y, _z) in zip(rows, rows[1:] + [(now, 0, 0, 0, 0)]):
+            xa, xb = max(left, x(ta)), min(left + gw, x(tb))
+            if xb <= xa:
+                continue
+            if pl:
+                cr.set_source_rgba(*GREEN, 0.85)
+                cr.rectangle(xa, row_y["Charging"], xb - xa, 9)
+                cr.fill()
+            if sc:
+                cr.set_source_rgba(1, 1, 1, 0.75)
+                cr.rectangle(xa, row_y["Screen on"], xb - xa, 9)
+                cr.fill()
+        # the level: a step line (the percentage holds until it changes)
+        cr.set_line_width(2.4)
+        cr.set_line_join(cairo.LINE_JOIN_ROUND)
+        first = True
+        prev = None
+        for t, p, _pl, _sc, _m in rows:
+            xt = max(left, x(t))
+            if first:
+                cr.move_to(xt, y(p))
+                first = False
+            else:
+                cr.line_to(xt, y(prev))
+                cr.line_to(xt, y(p))
+            prev = p
+        cr.line_to(left + gw, y(prev))
+        path = cr.copy_path()
+        cr.set_source_rgba(*ACCENT, 0.95)
+        cr.stroke()
+        # fill under the line
+        cr.append_path(path)
+        cr.line_to(left + gw, y(0))
+        cr.line_to(max(left, x(rows[0][0])), y(0))
+        cr.close_path()
+        g = cairo.LinearGradient(0, top, 0, top + gh)
+        g.add_color_stop_rgba(0, *ACCENT, 0.25)
+        g.add_color_stop_rgba(1, *ACCENT, 0.02)
+        cr.set_source(g)
+        cr.fill()
+        return False
+
+
+if __name__ == "__main__":
+    sys.exit(ui.run("org.titanpocket.battery", BatteryApp, lock="titan-battery"))

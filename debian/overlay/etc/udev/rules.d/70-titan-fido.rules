@@ -1,0 +1,6 @@
+# FIDO security keys for the browser and the apps (titan-webauthn), in the session's user's
+# titan group (docs/desktop.md, "The session user"): systemd's uaccess tag reaches only the
+# seat's active session, and the browser may run as its own user. systemd's 60-fido-id.rules
+# marks any HID device with the FIDO usage page (USB keys, and titan-nfc fido-bridge's virtual
+# key for NFC ones) ID_SECURITY_TOKEN=1; only those hidraw nodes open to the titan group.
+SUBSYSTEM=="hidraw", ENV{ID_SECURITY_TOKEN}=="1", GROUP="titan", MODE="0660"

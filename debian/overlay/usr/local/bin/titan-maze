@@ -1,0 +1,803 @@
+#!/usr/bin/python3
+"""
+titan-maze: tilt the phone to roll a drop of water through a maze (GTK 4,
+titan_ui4).
+
+A test of the motion sensors as much as a game. The tilt comes from the
+gyroscope and the accelerometer together (a complementary filter: the gyro
+turns the gravity vector at 100 Hz, the accelerometer pulls it back toward
+what it measures, time constant ~1 s), so the drop answers a turn at once
+and still settles level. The Sensors view shows what each sensor reports,
+its rate, and the tilt from the accelerometer alone next to the fused one.
+
+- Reach the glowing ring. Each level is bigger; from level 3 there are holes
+  that send the drop back to the start.
+- Level: takes the way you hold the phone now as flat.
+- Hard knocks on a wall buzz the vibration motor.
+- Keys: arrows or WASD tilt too (no sensors needed), R restart, N next
+  level, L level, H sensors, Esc quit.
+
+Best times per level: ~/.local/share/titan-maze/best.json.
+"""
+import json
+import math
+import os
+import random
+import sys
+import time
+
+import titan_ui4 as ui
+import cairo  # noqa: E402
+import gi  # noqa: E402
+
+gi.require_version("PangoCairo", "1.0")
+from gi.repository import Gdk, GLib, Gtk, Pango, PangoCairo  # noqa: E402
+import titan_sensors  # noqa: E402
+import titan_vibrator  # noqa: E402
+
+N, E, S, W = 1, 2, 4, 8
+DIRS = ((N, 0, -1, S), (E, 1, 0, W), (S, 0, 1, N), (W, -1, 0, E))
+BALL_R = 0.29            # cells
+WALL_H = 0.07            # half the wall's thickness, cells
+HOLE_R = 0.34
+A_PX = 420.0             # px/s^2 per m/s^2 of downhill gravity
+DAMP = 0.7               # rolling loss, 1/s
+BOUNCE = 0.38
+VMAX_PX = 1500.0
+MIN_CELL = 34.0
+ALPHA_FUSED = 0.02       # accelerometer weight per sample with the gyro
+ALPHA_ACC = 0.25         # ... without it
+BEST = os.path.expanduser("~/.local/share/titan-maze/best.json")
+ACCENT = (1.0, 0.824, 0.29)
+
+
+def norm(v):
+    m = math.sqrt(v[0] * v[0] + v[1] * v[1] + v[2] * v[2])
+    return (v[0] / m, v[1] / m, v[2] / m) if m > 1e-9 else (0.0, 0.0, 1.0)
+
+
+def tilt_deg(g):
+    """How far a gravity unit vector is from the screen facing up."""
+    return math.degrees(math.acos(max(-1.0, min(1.0, g[2]))))
+
+
+def fmt_time(t):
+    return "%d:%04.1f" % (int(t) // 60, t % 60)
+
+
+# ---- the maze ----
+
+class Maze:
+    def __init__(self, cols, rows, holes):
+        self.cols, self.rows = cols, rows
+        self.walls = [[N | E | S | W] * rows for _ in range(cols)]
+        self._carve()
+        dist, prev = self._bfs((0, 0))
+        self.goal = max(dist, key=dist.get)
+        path = set()
+        c = self.goal
+        while c is not None:
+            path.add(c)
+            c = prev[c]
+        self.path = path
+        self.holes = self._holes(holes, dist)
+
+    def _carve(self):
+        seen = {(0, 0)}
+        stack = [(0, 0)]
+        while stack:
+            x, y = stack[-1]
+            nxt = [(b, x + dx, y + dy, ob) for b, dx, dy, ob in DIRS
+                   if 0 <= x + dx < self.cols and 0 <= y + dy < self.rows
+                   and (x + dx, y + dy) not in seen]
+            if not nxt:
+                stack.pop()
+                continue
+            b, nx, ny, ob = random.choice(nxt)
+            self.walls[x][y] &= ~b
+            self.walls[nx][ny] &= ~ob
+            seen.add((nx, ny))
+            stack.append((nx, ny))
+
+    def open_dirs(self, x, y):
+        return [(x + dx, y + dy) for b, dx, dy, _ in DIRS if not self.walls[x][y] & b]
+
+    def _bfs(self, start):
+        dist, prev = {start: 0}, {start: None}
+        q = [start]
+        for c in q:
+            for n in self.open_dirs(*c):
+                if n not in dist:
+                    dist[n] = dist[c] + 1
+                    prev[n] = c
+                    q.append(n)
+        return dist, prev
+
+    def _holes(self, n, dist):
+        """Holes off the solution path, away from the start and the goal;
+        dead ends first (where a careless roll ends)."""
+        if n <= 0:
+            return []
+        cand = [c for c in dist if c not in self.path and dist[c] > 2
+                and abs(c[0] - self.goal[0]) + abs(c[1] - self.goal[1]) > 1]
+        dead = [c for c in cand if len(self.open_dirs(*c)) == 1]
+        rest = [c for c in cand if c not in dead]
+        random.shuffle(dead)
+        random.shuffle(rest)
+        # also some next to the path: near misses
+        near = [c for c in rest if any(n in self.path for n in self.open_dirs(*c))]
+        picks = []
+        for c in dead + near + rest:
+            if len(picks) >= n:
+                break
+            if all(abs(c[0] - p[0]) + abs(c[1] - p[1]) > 1 for p in picks):
+                picks.append(c)
+        return picks
+
+    def segments_near(self, cx, cy):
+        """The wall segments (cell units) of the cells around (cx, cy)."""
+        out = []
+        x0, y0 = int(cx), int(cy)
+        for x in range(max(0, x0 - 1), min(self.cols, x0 + 2)):
+            for y in range(max(0, y0 - 1), min(self.rows, y0 + 2)):
+                w = self.walls[x][y]
+                if w & N:
+                    out.append((x, y, x + 1, y))
+                if w & S:
+                    out.append((x, y + 1, x + 1, y + 1))
+                if w & W:
+                    out.append((x, y, x, y + 1))
+                if w & E:
+                    out.append((x + 1, y, x + 1, y + 1))
+        return out
+
+    def all_segments(self):
+        """Walls merged into long runs, for drawing."""
+        segs = []
+        for y in range(self.rows + 1):          # horizontal: the N edge of row y
+            run = None
+            for x in range(self.cols + 1):
+                on = x < self.cols and ((y < self.rows and self.walls[x][y] & N) or
+                                        (y == self.rows and self.walls[x][y - 1] & S))
+                if on and run is None:
+                    run = x
+                elif not on and run is not None:
+                    segs.append((run, y, x, y))
+                    run = None
+        for x in range(self.cols + 1):          # vertical: the W edge of column x
+            run = None
+            for y in range(self.rows + 1):
+                on = y < self.rows and ((x < self.cols and self.walls[x][y] & W) or
+                                        (x == self.cols and self.walls[x - 1][y] & E))
+                if on and run is None:
+                    run = y
+                elif not on and run is not None:
+                    segs.append((x, run, x, y))
+                    run = None
+        return segs
+
+
+# ---- tilt: gyro + accelerometer ----
+
+class Tilt:
+    def __init__(self):
+        self.acc = titan_sensors.Sensor("acc", hz=50)
+        self.gyro = titan_sensors.Sensor("gyro", hz=100)
+        self.g = None               # fused gravity, unit, device axes
+        self.g_acc = None           # accelerometer only (smoothed a little)
+        self.a_mag = 0.0
+        self.w = (0.0, 0.0, 0.0)    # last gyro rate, rad/s (bias removed)
+        self.bias = titan_sensors.GyroBias()
+        self.gyro_t = None
+        self.ref = (0.0, 0.0, 1.0)  # "flat"
+        self.counts = {"acc": 0, "gyro": 0}
+        self.rates = {"acc": 0.0, "gyro": 0.0}
+        self.rate_t = time.monotonic()
+        self.on = False
+
+    def start(self):
+        if self.on:
+            return
+        self.acc.start()
+        self.gyro.start()
+        self.gyro_t = None
+        self.on = True
+
+    def stop(self):
+        if not self.on:
+            return
+        self.acc.stop()
+        self.gyro.stop()
+        self.bias.save()
+        self.on = False
+
+    def have(self):
+        return self.acc.fd >= 0
+
+    def update(self):
+        if not self.on:
+            return
+        self.acc.keep_alive()
+        self.gyro.keep_alive()
+        gyro = self.gyro.read()
+        acc = self.acc.read()
+        self.counts["gyro"] += len(gyro)
+        self.counts["acc"] += len(acc)
+        settled = time.monotonic() - self.gyro.started > titan_sensors.GYRO_SETTLE
+        for ts, w, _st in gyro:
+            if not settled:
+                continue
+            self.bias.feed(ts, w)
+            w = self.w = self.bias.correct(w)
+            if self.gyro_t is not None and self.g is not None:
+                dt = min(0.05, max(0.0, ts - self.gyro_t))
+                # a fixed world vector seen from a turning device: dg = -w x g dt
+                g = self.g
+                cx = w[1] * g[2] - w[2] * g[1]
+                cy = w[2] * g[0] - w[0] * g[2]
+                cz = w[0] * g[1] - w[1] * g[0]
+                self.g = norm((g[0] - cx * dt, g[1] - cy * dt, g[2] - cz * dt))
+            self.gyro_t = ts
+        fused = (self.gyro.fd >= 0 and settled and self.bias.learned
+                 and time.monotonic() - self.gyro.last < 0.5)
+        for _ts, a, _st in acc:
+            self.a_mag = math.sqrt(a[0] * a[0] + a[1] * a[1] + a[2] * a[2])
+            u = norm(a)
+            self.g_acc = u if self.g_acc is None else norm(
+                tuple(o + 0.3 * (n - o) for o, n in zip(self.g_acc, u)))
+            if self.g is None:
+                self.g = u
+            else:
+                k = ALPHA_FUSED if fused else ALPHA_ACC
+                self.g = norm(tuple(o + k * (n - o) for o, n in zip(self.g, u)))
+        now = time.monotonic()
+        if now - self.rate_t >= 1.0:
+            for k in self.counts:
+                self.rates[k] = self.counts[k] / (now - self.rate_t)
+                self.counts[k] = 0
+            self.rate_t = now
+
+    def level_here(self):
+        if self.g is not None:
+            self.ref = self.g
+
+    def downhill(self):
+        """Gravity along the screen, m/s^2, screen axes (x right, y down)."""
+        if self.g is None:
+            return 0.0, 0.0
+        g, r = self.g, self.ref
+        return -(g[0] - r[0]) * 9.81, (g[1] - r[1]) * 9.81
+
+
+# ---- the game ----
+
+class Game:
+    def __init__(self):
+        self.level = 1
+        self.maze = None
+        self.size = (0, 0)
+        self.best = {}
+        try:
+            with open(BEST) as f:
+                self.best = {int(k): v for k, v in json.load(f).items()}
+        except (OSError, ValueError):
+            pass
+
+    def save_best(self):
+        try:
+            os.makedirs(os.path.dirname(BEST), exist_ok=True)
+            with open(BEST + ".tmp", "w") as f:
+                json.dump(self.best, f)
+            os.replace(BEST + ".tmp", BEST)
+        except OSError:
+            pass
+
+    def dims(self, w, h):
+        maxc = max(5, int(w / MIN_CELL))
+        cols = min(maxc, 5 + 2 * self.level)
+        rows = max(3, min(int(h / MIN_CELL), round(cols * h / w)))
+        return cols, rows
+
+    def new_level(self, w, h):
+        cols, rows = self.dims(w, h)
+        holes = 0 if self.level < 3 else min(2 + (self.level - 3) * 2, cols * rows // 8)
+        self.maze = Maze(cols, rows, holes)
+        self.reset_ball()
+        self.state = "play"
+        self.elapsed = 0.0
+        self.state_t = 0.0
+
+    def reset_ball(self):
+        self.x, self.y = 0.5, 0.5
+        self.vx = self.vy = 0.0
+        self.squash, self.squash_ang = 0.0, 0.0
+        self.fall = None
+
+    def step(self, ax, ay, dt, cell, knock):
+        """ax, ay: downhill gravity (m/s^2, screen axes); cell in px."""
+        m = self.maze
+        a = A_PX / cell
+        vmax = VMAX_PX / cell
+        # holes pull at their lip
+        for hx, hy in m.holes:
+            dx, dy = hx + 0.5 - self.x, hy + 0.5 - self.y
+            d = math.hypot(dx, dy)
+            if d < HOLE_R:
+                if d < HOLE_R * 0.62:
+                    self.fall = (hx + 0.5, hy + 0.5, 0.0)
+                    return
+                pull = 26.0 * (1 - d / HOLE_R)
+                ax += pull * dx / max(d, 1e-6) * cell / A_PX
+                ay += pull * dy / max(d, 1e-6) * cell / A_PX
+        self.vx += ax * a * dt
+        self.vy += ay * a * dt
+        damp = math.exp(-DAMP * dt)
+        self.vx *= damp
+        self.vy *= damp
+        sp = math.hypot(self.vx, self.vy)
+        if sp > vmax:
+            self.vx *= vmax / sp
+            self.vy *= vmax / sp
+            sp = vmax
+        n = max(1, min(16, int(math.ceil(sp * dt / 0.12))))
+        h = dt / n
+        hit = 0.0
+        for _ in range(n):
+            self.x += self.vx * h
+            self.y += self.vy * h
+            for x0, y0, x1, y1 in m.segments_near(self.x, self.y):
+                sx, sy = x1 - x0, y1 - y0
+                L2 = sx * sx + sy * sy
+                t = max(0.0, min(1.0, ((self.x - x0) * sx + (self.y - y0) * sy) / L2))
+                px, py = x0 + t * sx, y0 + t * sy
+                dx, dy = self.x - px, self.y - py
+                d = math.hypot(dx, dy)
+                lim = BALL_R + WALL_H
+                if d < lim and d > 1e-9:
+                    nx, ny = dx / d, dy / d
+                    self.x = px + nx * lim
+                    self.y = py + ny * lim
+                    vn = self.vx * nx + self.vy * ny
+                    if vn < 0:
+                        self.vx -= (1 + BOUNCE) * vn * nx
+                        self.vy -= (1 + BOUNCE) * vn * ny
+                        imp = -vn * cell
+                        if imp > hit:
+                            hit = imp
+                            self.squash_ang = math.atan2(ny, nx)
+        if hit > 120:
+            self.squash = max(self.squash, min(0.3, hit / 2600))
+            knock(hit)
+        self.squash *= math.exp(-14 * dt)
+        gx, gy = m.goal
+        if math.hypot(gx + 0.5 - self.x, gy + 0.5 - self.y) < 0.3:
+            self.state = "won"
+            self.state_t = 0.0
+
+
+class MazeApp(ui.AppWindow):
+    def __init__(self, app):
+        level_btn = ui.GlassButton("Level", height=46, size=16)
+        level_btn.set_tooltip_text("Hold the phone as you like, then tap: that is flat (L)")
+        level_btn.connect("clicked", lambda b: self.tilt.level_here())
+        self.hud_btn = ui.GlassButton("Sensors", height=46, size=16, toggle=True)
+        self.hud_btn.connect("toggled", self.on_hud)
+        new_btn = ui.GlassButton(icon=ui.ICONS["refresh"], height=46)
+        new_btn.set_tooltip_text("Restart (R)")
+        new_btn.connect("clicked", lambda b: self.restart())
+        # the maze reads the accelerometer itself: no water tilt
+        super().__init__(app, "Maze", "Level 1", actions=(level_btn, self.hud_btn, new_btn),
+                         tilt=False)
+        self.connect("close-request", self.on_quit)
+
+        self.tilt = Tilt()
+        self.game = Game()
+        self.keys = set()
+        self.hud = False
+        self.layer = None
+        self.layer_key = None
+        self.last_frame = None
+        self.last_knock = 0.0
+        self.paused = False
+
+        self.area = Gtk.DrawingArea()
+        self.area.set_vexpand(True)
+        self.area.set_margin_bottom(10)
+        self.area.set_draw_func(self.on_draw)
+        tap = Gtk.GestureClick()
+        tap.connect("pressed", lambda g, n, x, y: self.on_tap())
+        self.area.add_controller(tap)
+        self.body.append(self.area)
+
+        keys = Gtk.EventControllerKey()
+        keys.connect("key-pressed", self.on_key)
+        keys.connect("key-released", lambda c, kv, code, st: self.keys.discard(kv))
+        self.add_controller(keys)
+        self.connect("notify::is-active", lambda *a: self.update_pause())
+        self.area.add_tick_callback(self.on_tick)
+        GLib.timeout_add(500, self.watch_screen)
+
+    # ---- running or paused ----
+
+    def watch_screen(self):
+        self.update_pause()
+        return True
+
+    def update_pause(self):
+        paused = not self.is_active() or titan_sensors.screen_off()
+        if paused != self.paused:
+            self.paused = paused
+            self.last_frame = None
+            if paused:
+                self.tilt.stop()
+            else:
+                self.tilt.start()
+            self.area.queue_draw()
+
+    def on_quit(self, *a):
+        self.tilt.stop()
+        return False
+
+    # ---- input ----
+
+    def on_hud(self, b, on):
+        self.hud = on
+        self.area.queue_draw()
+
+    def restart(self):
+        alloc = self.area.get_allocation()
+        self.game.new_level(alloc.width, alloc.height)
+        self.layer = None
+
+    def next_level(self):
+        self.game.level += 1
+        self.restart()
+
+    def on_key(self, ctl, k, code, state):
+        ch = chr(Gdk.keyval_to_unicode(k)).lower() if Gdk.keyval_to_unicode(k) else ""
+        if ch == "r":
+            self.restart()
+        elif ch == "n":
+            self.next_level()
+        elif ch == "l":
+            self.tilt.level_here()
+        elif ch == "h":
+            self.hud_btn.set_active(not self.hud_btn.get_active())
+        else:
+            self.keys.add(k)
+            return False
+        return True
+
+    def on_tap(self):
+        if self.game.maze and self.game.state == "won":
+            self.next_level()
+        return True
+
+    def key_tilt(self):
+        ax = ay = 0.0
+        K = Gdk
+        if self.keys & {K.KEY_Left, K.KEY_a, K.KEY_A}:
+            ax -= 2.5
+        if self.keys & {K.KEY_Right, K.KEY_d, K.KEY_D}:
+            ax += 2.5
+        if self.keys & {K.KEY_Up, K.KEY_w, K.KEY_W}:
+            ay -= 2.5
+        if self.keys & {K.KEY_Down, K.KEY_s, K.KEY_S}:
+            ay += 2.5
+        return ax, ay
+
+    def knock(self, impact):
+        now = time.monotonic()
+        if now - self.last_knock < 0.09:
+            return
+        self.last_knock = now
+        ms = 25 if impact < 600 else 40
+        titan_vibrator.pulse(ms)
+
+    # ---- the frame ----
+
+    def board(self):
+        """(x0, y0, cell) of the maze in the drawing area."""
+        alloc = self.area.get_allocation()
+        m = self.game.maze
+        cell = min(alloc.width / m.cols, alloc.height / m.rows)
+        return ((alloc.width - cell * m.cols) / 2, (alloc.height - cell * m.rows) / 2, cell)
+
+    def on_tick(self, widget, clock):
+        alloc = widget.get_allocation()
+        if alloc.width < 50 or alloc.height < 50:
+            return True
+        g = self.game
+        if g.maze is None:
+            self.restart()
+            self.update_pause()
+        if self.paused:
+            return True
+        now = clock.get_frame_time() / 1e6
+        dt = 0.0 if self.last_frame is None else min(0.05, now - self.last_frame)
+        self.last_frame = now
+        self.tilt.update()
+        ax, ay = self.tilt.downhill()
+        kx, ky = self.key_tilt()
+        ax += kx
+        ay += ky
+        _, _, cell = self.board()
+        if g.state == "play":
+            if g.fall is not None:
+                fx, fy, t = g.fall
+                g.fall = (fx, fy, t + dt)
+                if t + dt > 0.45:
+                    g.reset_ball()
+            elif dt > 0:
+                g.elapsed += dt
+                g.step(ax, ay, dt, cell, self.knock)
+                if g.state == "won":
+                    prev = g.best.get(g.level)
+                    g.new_best = prev is None or g.elapsed < prev
+                    if g.new_best:
+                        g.best[g.level] = g.elapsed
+                        g.save_best()
+        else:
+            g.state_t += dt
+        g.t = now
+        sub = "Level %d · %s%s" % (
+            g.level, fmt_time(g.elapsed),
+            ("  ·  best %s" % fmt_time(g.best[g.level])) if g.level in g.best else "")
+        if sub != self.header.subtitle.get_text():
+            self.header.set_subtitle(sub)
+        widget.queue_draw()
+        return True
+
+    # ---- drawing ----
+
+    def text(self, cr, s, x, y, size, align=0.0, rgba=(1, 1, 1, 1), bold=False, mono=False):
+        layout = PangoCairo.create_layout(cr)
+        fd = Pango.FontDescription("%s %s%d" % ("Monospace" if mono else "Sans",
+                                                "Bold " if bold else "", size))
+        layout.set_font_description(fd)
+        layout.set_text(s, -1)
+        w, h = layout.get_pixel_size()
+        cr.set_source_rgba(*rgba)
+        cr.move_to(x - w * align, y)
+        PangoCairo.show_layout(cr, layout)
+        return w, h
+
+    def build_layer(self, w, h):
+        g = self.game
+        m = g.maze
+        x0, y0, cell = self.board()
+        surf = cairo.ImageSurface(cairo.FORMAT_ARGB32, w, h)
+        cr = cairo.Context(surf)
+        bw, bh = cell * m.cols, cell * m.rows
+        # the board: a sheet of frosted glass
+        pad = 6
+        rr = 18
+
+        def rounded(x, y, ww, hh, r):
+            cr.new_sub_path()
+            cr.arc(x + ww - r, y + r, r, -math.pi / 2, 0)
+            cr.arc(x + ww - r, y + hh - r, r, 0, math.pi / 2)
+            cr.arc(x + r, y + hh - r, r, math.pi / 2, math.pi)
+            cr.arc(x + r, y + r, r, math.pi, 1.5 * math.pi)
+            cr.close_path()
+        for i, a in enumerate((0.10, 0.07, 0.04)):
+            rounded(x0 - pad - i, y0 - pad + 4 + 2 * i, bw + 2 * pad + 2 * i, bh + 2 * pad, rr)
+            cr.set_source_rgba(0, 0, 0, a)
+            cr.fill()
+        rounded(x0 - pad, y0 - pad, bw + 2 * pad, bh + 2 * pad, rr)
+        grad = cairo.LinearGradient(0, y0, 0, y0 + bh)
+        grad.add_color_stop_rgba(0, 1, 1, 1, 0.13)
+        grad.add_color_stop_rgba(1, 1, 1, 1, 0.06)
+        cr.set_source(grad)
+        cr.fill_preserve()
+        cr.set_line_width(1.3)
+        cr.set_source_rgba(1, 1, 1, 0.45)
+        cr.stroke()
+        # the start: a faint dimple
+        cr.arc(x0 + 0.5 * cell, y0 + 0.5 * cell, 0.36 * cell, 0, 2 * math.pi)
+        cr.set_source_rgba(1, 1, 1, 0.08)
+        cr.fill()
+        # holes
+        for hx, hy in m.holes:
+            cx, cy, r = x0 + (hx + 0.5) * cell, y0 + (hy + 0.5) * cell, HOLE_R * cell
+            rg = cairo.RadialGradient(cx, cy - r * 0.25, 0, cx, cy, r)
+            rg.add_color_stop_rgba(0, 0.0, 0.0, 0.05, 0.92)
+            rg.add_color_stop_rgba(0.7, 0.02, 0.03, 0.10, 0.85)
+            rg.add_color_stop_rgba(1, 0.05, 0.06, 0.16, 0.55)
+            cr.arc(cx, cy, r, 0, 2 * math.pi)
+            cr.set_source(rg)
+            cr.fill()
+            cr.arc(cx, cy, r, 0.15 * math.pi, 0.85 * math.pi)
+            cr.set_line_width(1.5)
+            cr.set_source_rgba(1, 1, 1, 0.35)
+            cr.stroke()
+        # walls: glass rods with a shadow and a lit top
+        segs = m.all_segments()
+        wt = max(3.0, 2 * WALL_H * cell)
+        cr.set_line_cap(cairo.LINE_CAP_ROUND)
+
+        def rods(dx, dy, width, rgba):
+            for a, b, c, d in segs:
+                cr.move_to(x0 + a * cell + dx, y0 + b * cell + dy)
+                cr.line_to(x0 + c * cell + dx, y0 + d * cell + dy)
+            cr.set_line_width(width)
+            cr.set_source_rgba(*rgba)
+            cr.stroke()
+        rods(0, wt * 0.6, wt + 1, (0, 0, 0, 0.22))
+        rods(0, 0, wt, (0.80, 0.90, 1.0, 0.62))
+        rods(0, -wt * 0.18, max(1.0, wt * 0.35), (1, 1, 1, 0.75))
+        self.layer = surf
+        self.layer_key = (w, h, id(m))
+
+    def draw_goal(self, cr, x0, y0, cell, t):
+        gx, gy = self.game.maze.goal
+        cx, cy = x0 + (gx + 0.5) * cell, y0 + (gy + 0.5) * cell
+        pulse = 0.5 + 0.5 * math.sin(t * 3.2)
+        r = 0.36 * cell
+        glow = cairo.RadialGradient(cx, cy, r * 0.3, cx, cy, r * (1.5 + 0.2 * pulse))
+        glow.add_color_stop_rgba(0, *ACCENT, 0.0)
+        glow.add_color_stop_rgba(0.55, *ACCENT, 0.30 + 0.15 * pulse)
+        glow.add_color_stop_rgba(1, *ACCENT, 0.0)
+        cr.arc(cx, cy, r * 1.8, 0, 2 * math.pi)
+        cr.set_source(glow)
+        cr.fill()
+        cr.arc(cx, cy, r, 0, 2 * math.pi)
+        cr.set_line_width(max(2.0, 0.07 * cell))
+        cr.set_source_rgba(*ACCENT, 0.95)
+        cr.stroke()
+
+    def draw_ball(self, cr, x0, y0, cell):
+        g = self.game
+        bx, by = x0 + g.x * cell, y0 + g.y * cell
+        r = BALL_R * cell
+        scale = 1.0
+        if g.fall is not None:
+            fx, fy, t = g.fall
+            k = min(1.0, t / 0.45)
+            bx = bx + (x0 + fx * cell - bx) * min(1.0, k * 3)
+            by = by + (y0 + fy * cell - by) * min(1.0, k * 3)
+            scale = (1 - k) ** 1.5
+            if scale < 0.02:
+                return
+        cr.save()
+        cr.translate(bx, by)
+        # shadow, toward the low side a little
+        ax, ay = self.tilt.downhill()
+        sx, sy = 0.10 * r + 0.04 * r * ax, 0.22 * r + 0.04 * r * ay
+        cr.save()
+        cr.translate(sx * scale, sy * scale)
+        cr.scale(scale, scale * 0.92)
+        rg = cairo.RadialGradient(0, 0, r * 0.4, 0, 0, r * 1.25)
+        rg.add_color_stop_rgba(0, 0, 0, 0, 0.35)
+        rg.add_color_stop_rgba(1, 0, 0, 0, 0)
+        cr.arc(0, 0, r * 1.25, 0, 2 * math.pi)
+        cr.set_source(rg)
+        cr.fill()
+        cr.restore()
+        # squash on a knock: flatter along the wall's normal
+        cr.rotate(g.squash_ang)
+        cr.scale(scale * (1 - g.squash), scale * (1 + g.squash * 0.6))
+        cr.rotate(-g.squash_ang)
+        # the drop: clear water over the board, a bright rim, a shine
+        body = cairo.RadialGradient(-0.25 * r, -0.3 * r, 0.1 * r, 0, 0, r)
+        body.add_color_stop_rgba(0, 0.75, 0.95, 1.0, 0.55)
+        body.add_color_stop_rgba(0.75, 0.35, 0.70, 0.95, 0.45)
+        body.add_color_stop_rgba(1, 0.85, 0.97, 1.0, 0.85)
+        cr.arc(0, 0, r, 0, 2 * math.pi)
+        cr.set_source(body)
+        cr.fill()
+        cr.arc(0, 0, r, 0, 2 * math.pi)
+        cr.set_line_width(max(1.2, r * 0.08))
+        cr.set_source_rgba(1, 1, 1, 0.9)
+        cr.stroke()
+        sh = cairo.RadialGradient(-0.35 * r, -0.4 * r, 0, -0.35 * r, -0.4 * r, 0.42 * r)
+        sh.add_color_stop_rgba(0, 1, 1, 1, 0.95)
+        sh.add_color_stop_rgba(1, 1, 1, 1, 0)
+        cr.arc(-0.35 * r, -0.4 * r, 0.42 * r, 0, 2 * math.pi)
+        cr.set_source(sh)
+        cr.fill()
+        ca = cairo.RadialGradient(0.3 * r, 0.42 * r, 0, 0.3 * r, 0.42 * r, 0.35 * r)
+        ca.add_color_stop_rgba(0, 1, 1, 1, 0.45)
+        ca.add_color_stop_rgba(1, 1, 1, 1, 0)
+        cr.arc(0.3 * r, 0.42 * r, 0.35 * r, 0, 2 * math.pi)
+        cr.set_source(ca)
+        cr.fill()
+        cr.restore()
+
+    def panel(self, cr, x, y, w, h, r=16, a=0.55):
+        cr.new_sub_path()
+        cr.arc(x + w - r, y + r, r, -math.pi / 2, 0)
+        cr.arc(x + w - r, y + h - r, r, 0, math.pi / 2)
+        cr.arc(x + r, y + h - r, r, math.pi / 2, math.pi)
+        cr.arc(x + r, y + r, r, math.pi, 1.5 * math.pi)
+        cr.close_path()
+        cr.set_source_rgba(0.06, 0.09, 0.20, a)
+        cr.fill_preserve()
+        cr.set_line_width(1.2)
+        cr.set_source_rgba(1, 1, 1, 0.4)
+        cr.stroke()
+
+    def draw_hud(self, cr, w, h):
+        t = self.tilt
+        pw, ph = min(w - 24, 560), 216
+        x, y = (w - pw) / 2, h - ph - 10
+        self.panel(cr, x, y, pw, ph)
+        dim = (1, 1, 1, 0.72)
+        tx = x + 16
+        if not t.have():
+            self.text(cr, "No accelerometer (/dev/m_acc_misc): use the arrow keys",
+                      tx, y + 16, 13, rgba=dim)
+            return
+        ly = y + 12
+        g = t.g_acc or (0, 0, 1)
+        self.text(cr, "Accelerometer", tx, ly, 13, bold=True)
+        self.text(cr, "%5.1f Hz" % t.rates["acc"], x + pw - 16, ly, 12, align=1, rgba=dim, mono=True)
+        ly += 22
+        self.text(cr, "|a| %5.2f m/s²   tilt %4.1f°" % (t.a_mag, tilt_deg(g)),
+                  tx, ly, 12, mono=True, rgba=dim)
+        ly += 28
+        self.text(cr, "Gyroscope", tx, ly, 13, bold=True)
+        self.text(cr, ("%5.1f Hz" % t.rates["gyro"]) if t.gyro.fd >= 0 else "not found",
+                  x + pw - 16, ly, 12, align=1, rgba=dim, mono=True)
+        ly += 24
+        # rates as bars around zero, ±180 °/s full scale
+        bw = (pw - 32 - 2 * 12) / 3
+        for i, (name, v) in enumerate(zip("xyz", t.w)):
+            dps = math.degrees(v)
+            bx = tx + i * (bw + 12)
+            cr.rectangle(bx, ly + 18, bw, 8)
+            cr.set_source_rgba(1, 1, 1, 0.12)
+            cr.fill()
+            k = max(-1.0, min(1.0, dps / 180))
+            mid = bx + bw / 2
+            cr.rectangle(min(mid, mid + k * bw / 2), ly + 18, abs(k) * bw / 2, 8)
+            cr.set_source_rgba(*ACCENT, 0.9)
+            cr.fill()
+            self.text(cr, "%s %+6.1f°/s" % (name, dps), bx, ly, 12, mono=True, rgba=dim)
+        ly += 34
+        b = t.bias
+        self.text(cr, "bias %+5.1f %+5.1f %+5.1f °/s  %s" % (
+            tuple(math.degrees(v) for v in b.b) + ("still: learning" if b.still else
+                                                    "learned" if b.learned else "hold still",)),
+            tx, ly, 11, mono=True, rgba=dim)
+        ly += 24
+        self.text(cr, "Tilt", tx, ly, 13, bold=True)
+        ly += 22
+        fused = t.g or (0, 0, 1)
+        ax, ay = t.downhill()
+        self.text(cr, "fused %4.1f°   accel only %4.1f°   downhill %+5.2f %+5.2f" % (
+            tilt_deg(fused), tilt_deg(g), ax, ay), tx, ly, 12, mono=True, rgba=dim)
+
+    def on_draw(self, widget, cr, w, h):
+        g = self.game
+        if g.maze is None:
+            return False
+        if self.layer is None or self.layer_key != (w, h, id(g.maze)):
+            self.build_layer(w, h)
+        cr.set_source_surface(self.layer, 0, 0)
+        cr.paint()
+        x0, y0, cell = self.board()
+        t = getattr(g, "t", 0.0)
+        self.draw_goal(cr, x0, y0, cell, t)
+        self.draw_ball(cr, x0, y0, cell)
+        if g.state == "won":
+            k = min(1.0, g.state_t / 0.3)
+            pw, ph = 380, 130
+            self.panel(cr, (w - pw) / 2, (h - ph) / 2, pw, ph, 22, 0.7 * k)
+            self.text(cr, "Level %d done" % g.level, w / 2, (h - ph) / 2 + 18, 20,
+                      align=0.5, bold=True, rgba=(1, 1, 1, k))
+            self.text(cr, fmt_time(g.elapsed) + ("  ·  new best" if g.new_best else ""),
+                      w / 2, (h - ph) / 2 + 56, 16, align=0.5,
+                      rgba=(*ACCENT, k) if g.new_best else (1, 1, 1, 0.8 * k))
+            self.text(cr, "Tap for the next level", w / 2, (h - ph) / 2 + 92, 13,
+                      align=0.5, rgba=(1, 1, 1, 0.65 * k))
+        elif self.paused:
+            self.panel(cr, (w - 220) / 2, (h - 60) / 2, 220, 60, 20, 0.6)
+            self.text(cr, "Paused", w / 2, (h - 60) / 2 + 16, 17, align=0.5, bold=True)
+        if self.hud:
+            self.draw_hud(cr, w, h)
+        return False
+
+
+if __name__ == "__main__":
+    sys.exit(ui.run("org.titanpocket.maze", MazeApp, lock="titan-maze"))

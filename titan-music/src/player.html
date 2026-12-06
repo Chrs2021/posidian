@@ -1,0 +1,361 @@
+<!doctype html>
+<!-- titan-music's player: MusicKit JS v3, in Chromium as the browser user, driven by the app over
+     its bridge on 127.0.0.1 (bridge.rs). The app fills in the developer token. With ?signin it
+     is the sign-in window instead: one button, since Apple's sign-in popup needs a tap. With
+     ?svc=spotify it is Spotify's player instead: the Web Playback SDK, a Spotify Connect device
+     the app starts things on through Spotify's Web API (spotify.rs); its token comes from the
+     app (sp-token). With ?svc=youtube it is YouTube's embedded player (the IFrame Player API),
+     playing what the app found through YouTube's Data API (youtube.rs). -->
+<html>
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Music</title>
+<style>
+  html, body { margin: 0; height: 100%; background: #10204A; color: #fff;
+    font: 20px "Atkinson Hyperlegible", sans-serif; }
+  body { display: flex; flex-direction: column; align-items: center; justify-content: center;
+    gap: 24px; padding: 24px; box-sizing: border-box; text-align: center; }
+  button { font: inherit; font-size: 24px; min-height: 72px; min-width: 70%; border-radius: 22px;
+    border: 1px solid rgba(255,255,255,0.4); background: #D6346A; color: #fff; padding: 0 24px; }
+  #msg { min-height: 2em; opacity: 0.85; }
+</style>
+</head>
+<body>
+<div id="ui" hidden>
+  <p>Sign in with your Apple ID so this phone can play Apple Music.</p>
+  <button id="go">Sign in to Apple Music</button>
+</div>
+<p id="msg"></p>
+<div id="yt"></div>
+<script>
+"use strict";
+const TOKEN = "%%DEVELOPER_TOKEN%%";
+const BASE = location.pathname.replace(/[^/]*$/, "");
+const SIGNIN = new URLSearchParams(location.search).has("signin");
+const SPOTIFY = new URLSearchParams(location.search).get("svc") === "spotify";
+const YOUTUBE = new URLSearchParams(location.search).get("svc") === "youtube";
+let music = null;
+
+function up(m) {
+  return fetch(BASE + "up", { method: "POST", body: JSON.stringify(m), keepalive: true }).catch(() => {});
+}
+function errText(e) {
+  if (!e) return "unknown error";
+  return String(e.errorCode || e.message || e.description || e);
+}
+function msg(t) { document.getElementById("msg").textContent = t; }
+
+// MusicKit keeps the Apple ID sign-in in this origin's storage. The port (so the origin)
+// changes at each start of the app, and the sign-in window is closed soon after it signs in,
+// so the app keeps a copy (session.json, 0600) and the player puts it back before MusicKit
+// starts.
+function dumpStorage() {
+  const o = {};
+  for (let i = 0; i < localStorage.length; i++) {
+    const k = localStorage.key(i);
+    o[k] = localStorage.getItem(k);
+  }
+  return { local: o, cookies: document.cookie };
+}
+async function restoreStorage() {
+  try {
+    const r = await fetch(BASE + "session.json", { cache: "no-store" });
+    if (!r.ok) return;
+    const s = await r.json();
+    for (const [k, v] of Object.entries(s.local || {})) {
+      if (localStorage.getItem(k) === null) localStorage.setItem(k, v);
+    }
+    for (const c of String(s.cookies || "").split(/;\s*/)) {
+      if (c && !document.cookie.split(/;\s*/).some(x => x.split("=")[0] === c.split("=")[0]))
+        document.cookie = c + "; path=/; max-age=15552000; samesite=lax";
+    }
+  } catch (e) { /* no copy yet */ }
+}
+
+function art(a, px) {
+  const u = a && (a.url || a);
+  return typeof u === "string" ? u : null;
+}
+
+function state() {
+  const it = music.nowPlayingItem;
+  const at = it && it.attributes || {};
+  return {
+    type: "state",
+    playing: music.isPlaying,
+    playbackState: music.playbackState,
+    time: music.currentPlaybackTime || 0,
+    duration: music.currentPlaybackDuration || (at.durationInMillis ? at.durationInMillis / 1000 : 0),
+    position: music.queue ? music.queue.position : -1,
+    length: music.queue ? music.queue.length : 0,
+    shuffle: music.shuffleMode,
+    item: it ? { id: it.id, title: at.name || it.title || "", artist: at.artistName || it.artistName || "",
+                 album: at.albumName || it.albumName || "", artwork: art(at.artwork) } : null,
+  };
+}
+
+let lastPush = 0;
+function push(force) {
+  const now = Date.now();
+  if (!force && now - lastPush < 900) return;
+  lastPush = now;
+  up(state());
+}
+
+async function handle(c) {
+  try {
+    switch (c.op) {
+      case "api": {
+        const r = await music.api.music(c.path, c.params || {});
+        up({ type: "reply", id: c.id, ok: true, data: r.data });
+        return;
+      }
+      case "queue": {
+        music.shuffleMode = c.shuffle ? 1 : 0;
+        const desc = Object.assign({}, c.queue, { startPlaying: true });
+        await music.setQueue(desc);
+        if (!music.isPlaying) await music.play();
+        break;
+      }
+      case "toggle": music.isPlaying ? music.pause() : await music.play(); break;
+      case "play": await music.play(); break;
+      case "pause": music.pause(); break;
+      case "next": await music.skipToNextItem(); break;
+      case "prev":
+        if (music.currentPlaybackTime > 4) await music.seekToTime(0);
+        else await music.skipToPreviousItem();
+        break;
+      case "seek": await music.seekToTime(c.time); break;
+      case "state": break;
+      case "signout": await music.unauthorize(); up({ type: "auth", authorized: false }); return;
+    }
+    if (c.id !== undefined) up({ type: "reply", id: c.id, ok: true, data: null });
+  } catch (e) {
+    if (c.id !== undefined) up({ type: "reply", id: c.id, ok: false, error: errText(e) });
+    else up({ type: "error", op: c.op, error: errText(e) });
+  }
+  push(true);
+}
+
+// ---- Spotify ----
+
+let sp = null;
+let spLast = null;
+
+function spState(s) {
+  const t = s && s.track_window && s.track_window.current_track;
+  if (s) spLast = { at: Date.now(), s };
+  return {
+    type: "state",
+    playing: !!(s && !s.paused),
+    time: s ? s.position / 1000 : 0,
+    duration: s ? s.duration / 1000 : 0,
+    position: -1,
+    length: 0,
+    item: t ? { id: t.id || t.uri, title: t.name || "", artist: (t.artists || []).map(a => a.name).join(", "),
+                album: (t.album && t.album.name) || "",
+                artwork: t.album && t.album.images && t.album.images.length
+                  ? t.album.images.reduce((a, b) => ((b.width || 0) > (a.width || 0) ? b : a)).url : null } : null,
+  };
+}
+
+async function spPush() {
+  if (!sp) return;
+  try { up(spState(await sp.getCurrentState())); } catch (e) { /* not ready */ }
+}
+
+async function spHandle(c) {
+  try {
+    switch (c.op) {
+      case "toggle": await sp.togglePlay(); break;
+      case "play": await sp.resume(); break;
+      case "pause": await sp.pause(); break;
+      case "next": await sp.nextTrack(); break;
+      case "prev":
+        if (spLast && !spLast.s.paused && spLast.s.position + (Date.now() - spLast.at) > 4000) await sp.seek(0);
+        else await sp.previousTrack();
+        break;
+      case "seek": await sp.seek(Math.round(c.time * 1000)); break;
+      case "state": break;
+    }
+    if (c.id !== undefined) up({ type: "reply", id: c.id, ok: true, data: null });
+  } catch (e) {
+    if (c.id !== undefined) up({ type: "reply", id: c.id, ok: false, error: errText(e) });
+    else up({ type: "error", op: c.op, error: errText(e) });
+  }
+  spPush();
+}
+
+window.onSpotifyWebPlaybackSDKReady = () => {
+  sp = new Spotify.Player({
+    name: "Titan Pocket",
+    volume: 1.0,
+    getOAuthToken: cb => fetch(BASE + "sp-token", { cache: "no-store" })
+      .then(r => r.ok ? r.text() : Promise.reject(new Error("no token")))
+      .then(cb)
+      .catch(e => up({ type: "fatal", error: "Spotify: " + errText(e) })),
+  });
+  sp.addListener("ready", ({ device_id }) => up({ type: "sp-ready", device: device_id }));
+  sp.addListener("not_ready", () => up({ type: "error", op: "spotify", error: "Spotify: the player went offline" }));
+  sp.addListener("initialization_error", ({ message }) => up({ type: "fatal", error: "Spotify's player didn't start: " + message }));
+  sp.addListener("authentication_error", ({ message }) => up({ type: "sp-auth", error: message }));
+  sp.addListener("account_error", () => up({ type: "fatal", error: "Spotify plays here only with Spotify Premium." }));
+  sp.addListener("playback_error", ({ message }) => up({ type: "error", op: "playback", error: "Spotify: " + message }));
+  sp.addListener("player_state_changed", s => up(spState(s)));
+  sp.connect().then(ok => { if (!ok) up({ type: "fatal", error: "Spotify's player didn't connect" }); });
+  setInterval(() => { if (spLast && !spLast.s.paused) spPush(); }, 1000);
+  poll();
+};
+
+// ---- YouTube ----
+
+let yt = null;
+let ytShuffle = false;
+let ytLastId = null;
+
+function ytState() {
+  const d = yt.getVideoData ? yt.getVideoData() : {};
+  const id = d && d.video_id;
+  const st = yt.getPlayerState();
+  return {
+    type: "state",
+    playing: st === 1 || st === 3,
+    time: yt.getCurrentTime() || 0,
+    duration: yt.getDuration() || 0,
+    position: yt.getPlaylistIndex ? yt.getPlaylistIndex() : -1,
+    length: (yt.getPlaylist && yt.getPlaylist() || []).length,
+    item: id ? { id, title: d.title || "", artist: (d.author || "").replace(/ - Topic$/, ""), album: "",
+                 artwork: "https://i.ytimg.com/vi/" + id + "/hqdefault.jpg" } : null,
+  };
+}
+
+function ytPush() { if (yt) up(ytState()); }
+
+async function ytHandle(c) {
+  try {
+    switch (c.op) {
+      case "queue": {
+        const q = c.queue;
+        ytShuffle = !!c.shuffle;
+        if (q.list) yt.loadPlaylist({ list: q.list, listType: "playlist", index: q.index || 0 });
+        else yt.loadPlaylist(q.videos, q.index || 0);
+        break;
+      }
+      case "toggle": yt.getPlayerState() === 1 ? yt.pauseVideo() : yt.playVideo(); break;
+      case "play": yt.playVideo(); break;
+      case "pause": yt.pauseVideo(); break;
+      case "next": yt.nextVideo(); break;
+      case "prev":
+        if (yt.getCurrentTime() > 4) yt.seekTo(0, true);
+        else yt.previousVideo();
+        break;
+      case "seek": yt.seekTo(c.time, true); break;
+      case "state": break;
+    }
+    if (c.id !== undefined) up({ type: "reply", id: c.id, ok: true, data: null });
+  } catch (e) {
+    if (c.id !== undefined) up({ type: "reply", id: c.id, ok: false, error: errText(e) });
+    else up({ type: "error", op: c.op, error: errText(e) });
+  }
+  setTimeout(ytPush, 300);
+}
+
+window.onYouTubeIframeAPIReady = () => {
+  // small: the video is never seen, and a small one decodes cheaply
+  yt = new YT.Player("yt", {
+    width: 256, height: 144,
+    playerVars: { autoplay: 1, controls: 0, playsinline: 1, origin: location.origin },
+    events: {
+      onReady: () => { up({ type: "yt-ready" }); poll(); },
+      onStateChange: e => {
+        // a list's shuffle once it plays (the API takes it only then)
+        if (e.data === 1 && ytShuffle) { yt.setShuffle(true); ytShuffle = false; }
+        const d = yt.getVideoData();
+        if (d && d.video_id !== ytLastId) ytLastId = d.video_id;
+        ytPush();
+      },
+      onError: e => {
+        const why = { 2: "a bad video ID", 5: "the player can't play it", 100: "the video is gone",
+                      101: "it can't be played outside YouTube", 150: "it can't be played outside YouTube" }[e.data] || ("error " + e.data);
+        up({ type: "error", op: "playback", error: "YouTube: " + why });
+        if ((yt.getPlaylist() || []).length > 1) yt.nextVideo();
+      },
+    },
+  });
+  setInterval(() => { if (yt && yt.getPlayerState && yt.getPlayerState() === 1) ytPush(); }, 1000);
+};
+
+async function poll() {
+  for (;;) {
+    try {
+      const r = await fetch(BASE + "cmd", { cache: "no-store" });
+      if (!r.ok) throw new Error("bridge " + r.status);
+      for (const c of await r.json()) (SPOTIFY ? spHandle : YOUTUBE ? ytHandle : handle)(c);
+    } catch (e) {
+      await new Promise(res => setTimeout(res, 1000));
+    }
+  }
+}
+
+async function start() {
+  try {
+    await MusicKit.configure({ developerToken: TOKEN, app: { name: "Titan Music", build: "0.1" } });
+  } catch (e) {
+    up({ type: "fatal", error: "MusicKit: " + errText(e) });
+    msg("MusicKit didn't start: " + errText(e));
+    return;
+  }
+  music = MusicKit.getInstance();
+  if (SIGNIN) {
+    if (music.isAuthorized) { up({ type: "signed-in", storage: dumpStorage() }); msg("Signed in. You can go back to Music."); return; }
+    document.getElementById("ui").hidden = false;
+    document.getElementById("go").onclick = async () => {
+      msg("Waiting for Apple…");
+      try {
+        await music.authorize();
+        if (music.isAuthorized) { up({ type: "signed-in", storage: dumpStorage() }); msg("Signed in. You can go back to Music."); }
+        else { msg("Not signed in."); }
+      } catch (e) {
+        up({ type: "signin-error", error: errText(e) });
+        msg("Sign-in failed: " + errText(e));
+      }
+    };
+    return;
+  }
+  for (const ev of ["playbackStateDidChange", "nowPlayingItemDidChange", "queuePositionDidChange", "shuffleModeDidChange"])
+    music.addEventListener(ev, () => push(true));
+  music.addEventListener("playbackTimeDidChange", () => push(false));
+  music.addEventListener("authorizationStatusDidChange", () =>
+    up({ type: "auth", authorized: music.isAuthorized, storage: music.isAuthorized ? dumpStorage() : null }));
+  music.addEventListener("mediaPlaybackError", e => up({ type: "error", op: "playback", error: errText(e) }));
+  up({ type: "ready", authorized: music.isAuthorized, storefront: music.storefrontId || "",
+       storage: music.isAuthorized ? dumpStorage() : null });
+  poll();
+}
+
+window.addEventListener("error", e => up({ type: "error", op: "page", error: String(e.message) }));
+if (!SPOTIFY && !YOUTUBE) document.addEventListener("musickitloaded", start);
+if (YOUTUBE) {
+  const sc = document.createElement("script");
+  sc.src = "https://www.youtube.com/iframe_api";
+  sc.onerror = () => up({ type: "fatal", error: "YouTube's player could not be loaded (offline?)" });
+  document.head.appendChild(sc);
+} else if (SPOTIFY) {
+  const sc = document.createElement("script");
+  sc.src = "https://sdk.scdn.co/spotify-player.js";
+  sc.onerror = () => up({ type: "fatal", error: "Spotify's player could not be loaded (offline?)" });
+  document.head.appendChild(sc);
+} else
+// the sign-in window starts clean, so a stale copy can't pass for a sign-in
+(SIGNIN ? Promise.resolve() : restoreStorage()).then(() => {
+  const sc = document.createElement("script");
+  sc.src = "https://js-cdn.music.apple.com/musickit/v3/musickit.js";
+  sc.async = true;
+  sc.setAttribute("data-web-components", "");
+  sc.onerror = () => up({ type: "fatal", error: "MusicKit JS could not be loaded (offline?)" });
+  document.head.appendChild(sc);
+});
+</script>
+</body>
+</html>

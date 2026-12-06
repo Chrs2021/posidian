@@ -1,0 +1,19 @@
+[package]
+name = "titan-messages"
+version = "0.1.0"
+edition = "2021"
+description = "Text messages for the Titan Pocket: a proof of concept for GTK apps in Rust"
+license = "GPL-2.0-or-later"
+
+[dependencies]
+gtk = { package = "gtk4", version = "0.9", features = ["v4_8"] }
+rusqlite = "0.32"
+titan-contacts = { path = "../titan-contacts", default-features = false }
+libc = "0.2"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 4
+panic = "abort"
+strip = true

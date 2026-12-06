@@ -1,0 +1,435 @@
+#!/usr/bin/python3
+"""
+titan-remote: touch-friendly universal IR remote for the Titan Pocket (GTK 4, titan_ui4).
+
+Browses the Flipper-IRDB library (/usr/local/share/titan-ir/Flipper-IRDB) by
+category, brand and model, or by search, and shows a remote's buttons as a
+grid. Signals are sent by titan-ir (Rust). While a remote is shown and the
+window has focus, the phone's volume keys send the remote's Vol+/Vol-
+instead of changing the phone's volume (see titan-powerkey).
+
+Favorites and recent remotes: ~/.config/titan-remote/state.json
+"""
+import json
+import os
+import re
+import subprocess
+import sys
+
+import titan_ui4 as ui
+import titan_water4 as water
+from gi.repository import Gdk, GLib, Gtk, Pango
+
+LIBRARY = "/usr/local/share/titan-ir/Flipper-IRDB"
+TITAN_IR = "/usr/local/bin/titan-ir"
+STATE = os.path.join(os.path.expanduser("~"), ".config", "titan-remote", "state.json")
+VOL_KEYS_GRAB = "/run/titan/volume-keys.grab"
+SKIP_TOP = {"_Converted_", ".git"}
+MAX_RESULTS = 150
+
+CSS = """
+.item { font-size: 22px; }
+.detail { font-size: 15px; color: rgba(255, 255, 255, 0.78); }
+.progress { font-size: 17px; color: rgba(255, 255, 255, 0.78); }
+.empty { font-size: 19px; color: rgba(255, 255, 255, 0.78); }
+entry { min-height: 52px; font-size: 21px; }
+list row { min-height: 64px; padding: 0 16px; }
+"""
+
+STAR = "M12 3.5l2.6 5.4 5.9.8-4.3 4.1 1 5.8L12 16.9l-5.2 2.7 1-5.8-4.3-4.1 5.9-.8z"
+
+# buttons shown first, in this order (matched on normalized names)
+PRIORITY = [
+    ["power", "power_on", "on_off", "onoff", "standby"],
+    ["vol_up", "volup", "volume_up", "vol+", "vplus"],
+    ["vol_dn", "vol_down", "voldown", "volume_down", "vol-", "vminus"],
+    ["mute"],
+    ["ch_next", "ch_up", "chup", "channel_up", "ch+", "ch_plus"],
+    ["ch_prev", "ch_down", "chdown", "channel_down", "ch-", "ch_minus"],
+    ["input", "source", "src", "tv_av", "av"],
+    ["menu"], ["home"], ["back", "return", "exit"], ["ok", "enter", "select"],
+    ["up"], ["down"], ["left"], ["right"],
+    ["play"], ["pause"], ["play_pause", "playpause"], ["stop"],
+]
+VOL_UP = PRIORITY[1]
+VOL_DN = PRIORITY[2]
+
+
+def norm(name):
+    return re.sub(r"[\s\-]+", "_", name.strip().lower())
+
+
+def button_names(path):
+    names = []
+    try:
+        with open(path, errors="replace") as f:
+            for line in f:
+                if line.startswith("name:"):
+                    n = line[5:].strip()
+                    if n and n not in names:
+                        names.append(n)
+    except OSError:
+        pass
+
+    def key(n):
+        k = norm(n)
+        for i, group in enumerate(PRIORITY):
+            if k in group:
+                return (0, i)
+        return (1, names.index(n))
+    return sorted(names, key=key)
+
+
+def pretty(s):
+    return s.replace("_", " ")
+
+
+class State:
+    def __init__(self):
+        try:
+            d = json.load(open(STATE))
+        except (OSError, ValueError):
+            d = {}
+        self.favorites = d.get("favorites", [])
+        self.recent = d.get("recent", [])
+
+    def save(self):
+        os.makedirs(os.path.dirname(STATE), exist_ok=True)
+        with open(STATE + ".new", "w") as f:
+            json.dump({"favorites": self.favorites, "recent": self.recent}, f, indent=1)
+        os.replace(STATE + ".new", STATE)
+
+    def used(self, rel):
+        if rel in self.recent:
+            self.recent.remove(rel)
+        self.recent.insert(0, rel)
+        del self.recent[12:]
+        self.save()
+
+    def toggle_favorite(self, rel):
+        if rel in self.favorites:
+            self.favorites.remove(rel)
+        else:
+            self.favorites.append(rel)
+        self.save()
+        return rel in self.favorites
+
+
+class RemoteApp(ui.AppWindow):
+    def __init__(self, app):
+        self.star = ui.GlassButton(icon=STAR, height=46)
+        self.star.connect("clicked", lambda b: self.toggle_star())
+        # the header: back goes up a level, or closes at the top
+        super().__init__(app, "Remote", " ", on_back=self.go_back, actions=[self.star])
+        ui.add_css(self.get_display(), CSS)
+        self.header.subtitle.set_ellipsize(Pango.EllipsizeMode.START)
+        self.connect("notify::is-active", lambda w, p: self.update_grab())
+        self.connect("close-request", self.on_quit)
+        keys = Gtk.EventControllerKey()
+        keys.connect("key-pressed", self.on_key)
+        self.add_controller(keys)
+
+        self.state = State()
+        self.index = self.build_index()
+        self.remote = None              # rel path of the open remote
+        self.remote_buttons = []
+        self.history = []               # page stack for Back
+        self.tvb_proc = None            # running "titan-ir tvbgone"
+        self.tvb_status = "Turns off TVs nearby: every TV power code in the library"
+        self.tvb_fraction = 0.0
+
+        self.content = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=10)
+        self.content.set_vexpand(True)
+        self.body.append(self.content)
+        self.show_home()
+
+    # ---- library
+
+    def build_index(self):
+        files = []
+        for root, dirs, names in os.walk(LIBRARY):
+            rel_root = os.path.relpath(root, LIBRARY)
+            if rel_root == ".":
+                dirs[:] = sorted(d for d in dirs if d not in SKIP_TOP)
+            else:
+                dirs.sort()
+            for n in sorted(names):
+                if n.endswith(".ir"):
+                    files.append(os.path.normpath(os.path.join(rel_root, n)))
+        return files
+
+    def children(self, prefix):
+        """(subdirs, files) directly under prefix ('' = top)"""
+        dirs, files = set(), []
+        plen = len(prefix) + 1 if prefix else 0
+        for rel in self.index:
+            if prefix and not rel.startswith(prefix + "/"):
+                continue
+            rest = rel[plen:]
+            if "/" in rest:
+                dirs.add(rest.split("/", 1)[0])
+            else:
+                files.append(rel)
+        return sorted(dirs), files
+
+    # ---- pages
+
+    def set_page(self, widget, title, subtitle="", remote=None, push=True):
+        if push and getattr(self, "page_fn", None):
+            self.history.append(self.page_fn)
+        while self.content.get_first_child():
+            self.content.remove(self.content.get_first_child())
+        widget.set_vexpand(True)
+        self.content.append(widget)
+        self.header.set_title(title)
+        self.header.set_subtitle(subtitle)
+        self.remote = remote
+        self.star.set_visible(remote is not None)
+        if remote:
+            self.star.set_kind("lit" if remote in self.state.favorites else "")
+        self.update_grab()
+
+    def go_back(self):
+        if self.history:
+            fn = self.history.pop()
+            fn(push=False)
+        else:
+            self.close()
+
+    def scrolled(self, child):
+        page = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
+        page.set_margin_bottom(16)
+        page.append(child)
+        return ui.scroll(page)
+
+    def list_rows(self, items, on_activate):
+        """items: (label, detail, payload), in a glass panel"""
+        lb = Gtk.ListBox(selection_mode=Gtk.SelectionMode.NONE)
+        lb.set_activate_on_single_click(True)
+        for text, detail, payload in items:
+            row = Gtk.ListBoxRow()
+            row.payload = payload
+            vb = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, valign=Gtk.Align.CENTER)
+            vb.append(ui.label(text, "item", ellipsize=True))
+            if detail:
+                d = ui.label(detail, "detail")
+                d.set_ellipsize(Pango.EllipsizeMode.START)
+                vb.append(d)
+            row.set_child(vb)
+            lb.append(row)
+        lb.connect("row-activated", lambda lb, row: on_activate(row.payload))
+        p = water.panel((4, 0, 4, 0))
+        p.inner.append(lb)
+        return p
+
+    def file_items(self, rels):
+        return [(pretty(os.path.splitext(os.path.basename(r))[0]), pretty(os.path.dirname(r)), r)
+                for r in rels]
+
+    def show_home(self, push=True):
+        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=10)
+        self.search = Gtk.SearchEntry(placeholder_text="Search %d remotes" % len(self.index))
+        box.append(self.search)
+        self.home_body = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
+        box.append(self.scrolled(self.home_body))
+        self.search.connect("search-changed", lambda e: self.fill_home())
+        self.history.clear()
+        self.page_fn = None
+        self.set_page(box, "Remote", "Flipper IR library", push=False)
+        self.page_fn = self.show_home
+        self.fill_home()
+        self.search.grab_focus()
+
+    def tvbgone_card(self):
+        box = water.panel((12, 18, 12, 18), spacing=8)
+        self.tvb_button = ui.GlassButton("Stop TV-B-Gone" if self.tvb_proc else "TV-B-Gone",
+                                         icon=ui.ICONS["stop" if self.tvb_proc else "remote"],
+                                         kind="destructive" if self.tvb_proc else "suggested",
+                                         height=58, size=20)
+        self.tvb_button.set_halign(Gtk.Align.START)
+        self.tvb_button.connect("clicked", lambda b: self.tvbgone_toggle())
+        box.inner.append(self.tvb_button)
+        self.tvb_bar = Gtk.ProgressBar(fraction=self.tvb_fraction)
+        self.tvb_bar.set_visible(self.tvb_proc is not None)
+        box.inner.append(self.tvb_bar)
+        self.tvb_label = ui.label(self.tvb_status, "progress", ellipsize=True)
+        box.inner.append(self.tvb_label)
+        return box
+
+    def tvbgone_set(self, status=None, fraction=None):
+        if status is not None:
+            self.tvb_status = status
+        if fraction is not None:
+            self.tvb_fraction = fraction
+        if getattr(self, "tvb_label", None) and self.tvb_label.get_parent():
+            self.tvb_label.set_text(self.tvb_status)
+            self.tvb_bar.set_fraction(self.tvb_fraction)
+
+    def tvbgone_toggle(self):
+        if self.tvb_proc:
+            subprocess.call([TITAN_IR, "stop"], stderr=subprocess.DEVNULL)
+            return
+        try:
+            self.tvb_proc = subprocess.Popen([TITAN_IR, "tvbgone", "-p"], stdout=subprocess.PIPE,
+                                             stderr=subprocess.STDOUT, text=True, bufsize=1)
+        except OSError as e:
+            self.tvbgone_set(str(e))
+            return
+        self.tvbgone_set("Starting…", 0.0)
+        GLib.io_add_watch(self.tvb_proc.stdout, GLib.IO_IN | GLib.IO_HUP, self.tvbgone_output)
+        self.refresh_home()
+
+    def tvbgone_output(self, source, condition):
+        line = source.readline() if condition & GLib.IO_IN else ""
+        if line:
+            line = line.strip()
+            m = re.match(r"(\d+)/(\d+) (.*)", line)
+            if m:
+                n, total = int(m.group(1)), int(m.group(2))
+                self.tvbgone_set("Sending %d/%d · %s" % (n, total, pretty(m.group(3))), n / total)
+            elif line.startswith("titan-ir: halted"):
+                self.tvbgone_set("Stopped (%s)" % line.split("halted ", 1)[1])
+            elif line.startswith("titan-ir:"):
+                self.tvbgone_set(line)
+            return True
+        # finished
+        rc = self.tvb_proc.wait()
+        if rc == 0 and not self.tvb_status.startswith("Stopped"):
+            self.tvbgone_set("Done: all codes sent", 1.0)
+        self.tvb_proc = None
+        self.refresh_home()
+        return False
+
+    def refresh_home(self):
+        if self.page_fn == self.show_home and getattr(self, "home_body", None):
+            self.fill_home()
+
+    def fill_home(self):
+        body = self.home_body
+        while body.get_first_child():
+            body.remove(body.get_first_child())
+        words = self.search.get_text().lower().split()
+        if words:
+            hits = [r for r in self.index if all(w in r.lower() for w in words)]
+            body.append(ui.section(
+                "%d match%s%s" % (len(hits), "" if len(hits) == 1 else "es",
+                                  " (first %d)" % MAX_RESULTS if len(hits) > MAX_RESULTS else "")))
+            if hits:
+                body.append(self.list_rows(self.file_items(hits[:MAX_RESULTS]), self.show_remote))
+            return
+        body.append(self.tvbgone_card())
+        favs = [r for r in self.state.favorites if r in self.index]
+        if favs:
+            body.append(ui.section("Favorites"))
+            body.append(self.list_rows(self.file_items(favs), self.show_remote))
+        recent = [r for r in self.state.recent if r in self.index and r not in favs][:6]
+        if recent:
+            body.append(ui.section("Recent"))
+            body.append(self.list_rows(self.file_items(recent), self.show_remote))
+        body.append(ui.section("Browse"))
+        grid = Gtk.Grid(row_spacing=10, column_spacing=10, column_homogeneous=True)
+        for k, cat in enumerate(self.children("")[0]):
+            b = ui.GlassButton(pretty(cat), height=62, size=19)
+            b.set_hexpand(True)
+            b.connect("clicked", lambda b, c=cat: self.show_folder(c))
+            grid.attach(b, k % 2, k // 2, 1, 1)
+        body.append(grid)
+
+    def show_folder(self, prefix, push=True):
+        dirs, files = self.children(prefix)
+        items = [(pretty(d), "", ("dir", prefix + "/" + d)) for d in dirs]
+        items += [(i[0], "", ("file", i[2])) for i in self.file_items(files)]
+
+        def activate(p):
+            kind, rel = p
+            (self.show_folder if kind == "dir" else self.show_remote)(rel)
+        page = self.scrolled(self.list_rows(items, activate))
+        self.set_page(page, pretty(os.path.basename(prefix)), pretty(os.path.dirname(prefix)),
+                      push=push)
+        self.page_fn = lambda push=True, p=prefix: self.show_folder(p, push)
+
+    def show_remote(self, rel, push=True):
+        path = os.path.join(LIBRARY, rel)
+        names = button_names(path)
+        self.remote_buttons = names
+        # the keypad: glass keys, three a row, power in red
+        grid = Gtk.Grid(row_spacing=10, column_spacing=10, column_homogeneous=True)
+        for k, n in enumerate(names):
+            power = norm(n) in PRIORITY[0]
+            b = ui.GlassButton(pretty(n), height=70, size=19,
+                               kind="destructive" if power else "")
+            b.set_hexpand(True)
+            b.power = power
+            b.connect("clicked", lambda b, n=n: self.send(n, b))
+            grid.attach(b, k % 3, k // 3, 1, 1)
+        body = self.scrolled(grid) if names else ui.label("No buttons in this file", "empty")
+        self.set_page(body, pretty(os.path.splitext(os.path.basename(rel))[0]),
+                      pretty(os.path.dirname(rel)), remote=rel, push=push)
+        self.page_fn = lambda push=True, r=rel: self.show_remote(r, push)
+        self.state.used(rel)
+
+    # ---- actions
+
+    def send(self, name, button=None):
+        if not self.remote:
+            return
+        try:
+            subprocess.Popen([TITAN_IR, "send", os.path.join(LIBRARY, self.remote), name],
+                             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        except OSError as e:
+            self.header.set_subtitle(str(e))
+            return
+        if button:                      # it lights up as it sends
+            button.set_kind("lit")
+            GLib.timeout_add(180, lambda: button.set_kind(
+                "destructive" if button.power else "") or False)
+
+    def toggle_star(self):
+        if self.remote:
+            fav = self.state.toggle_favorite(self.remote)
+            self.star.set_kind("lit" if fav else "")
+
+    def find_button(self, group):
+        for n in self.remote_buttons:
+            if norm(n) in group:
+                return n
+        return None
+
+    def has_volume(self):
+        return self.remote and (self.find_button(VOL_UP) or self.find_button(VOL_DN))
+
+    def update_grab(self, focused=None):
+        """own the hardware volume keys while a remote with volume is shown"""
+        if focused is None:
+            focused = self.is_active()
+        want = bool(focused and self.has_volume())
+        try:
+            if want:
+                # our PID: titan-powerkey ignores the grab once we're gone
+                with open(VOL_KEYS_GRAB, "w") as f:
+                    f.write("%d\n" % os.getpid())
+            elif os.path.exists(VOL_KEYS_GRAB):
+                os.unlink(VOL_KEYS_GRAB)
+        except OSError:
+            pass
+        return False
+
+    def on_key(self, ctl, keyval, code, state):
+        name = Gdk.keyval_name(keyval) or ""
+        if name in ("XF86AudioRaiseVolume", "XF86AudioLowerVolume") and self.has_volume():
+            b = self.find_button(VOL_UP if name == "XF86AudioRaiseVolume" else VOL_DN)
+            if b:
+                self.send(b)
+            return True
+        return False
+
+    def on_quit(self, *args):
+        if self.tvb_proc:
+            subprocess.call([TITAN_IR, "stop"], stderr=subprocess.DEVNULL)
+        self.remote = None
+        self.update_grab(False)
+        return False
+
+
+if __name__ == "__main__":
+    sys.exit(ui.run("org.titanpocket.remote", RemoteApp, lock="titan-remote"))

@@ -1,0 +1,35 @@
+{
+  "manifest_version": 3,
+  "name": "Titan Water",
+  "version": "1.0",
+  "description": "The Titan Pocket's look for Chromium: the Aurora wallpaper behind the tabs and new tabs, glassy blue toolbars, white text and the design's yellow accent. Loaded by titan-chromium (--load-extension); images from userspace/debian/wallpapers/gen-chromium-theme.py.",
+  "theme": {
+    "images": {
+      "theme_frame": "images/frame.png",
+      "theme_frame_inactive": "images/frame.png",
+      "theme_ntp_background": "images/ntp.png"
+    },
+    "colors": {
+      "frame": [16, 32, 74],
+      "frame_inactive": [16, 32, 74],
+      "toolbar": [30, 46, 104],
+      "toolbar_text": [255, 255, 255],
+      "toolbar_button_icon": [255, 255, 255],
+      "tab_text": [255, 255, 255],
+      "tab_background_text": [222, 228, 245],
+      "tab_background_text_inactive": [200, 208, 230],
+      "bookmark_text": [255, 255, 255],
+      "omnibox_background": [16, 24, 56],
+      "omnibox_text": [255, 255, 255],
+      "button_background": [255, 255, 255, 0.12],
+      "ntp_background": [16, 32, 74],
+      "ntp_text": [255, 255, 255],
+      "ntp_link": [255, 210, 74],
+      "ntp_header": [43, 217, 195]
+    },
+    "properties": {
+      "ntp_background_alignment": "center",
+      "ntp_background_repeat": "no-repeat"
+    }
+  }
+}

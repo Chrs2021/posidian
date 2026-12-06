@@ -1,0 +1,29 @@
+[package]
+name = "titan-sensord"
+version = "0.1.0"
+edition = "2024"
+description = "The Titan Pocket's sensor server (one owner of the SCP hub's IIO sensors, any number of readers) and its client library"
+publish = false
+
+[lib]
+name = "titan_sensors"
+path = "src/lib.rs"
+
+[[bin]]
+name = "titan-sensord"
+path = "src/bin/sensord.rs"
+
+[[bin]]
+name = "titan-sensors-cat"
+path = "src/bin/cat.rs"
+
+[dependencies]
+titan-session = { path = "../titan-session" }
+libc = "0.2"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 4
+panic = "abort"
+strip = true

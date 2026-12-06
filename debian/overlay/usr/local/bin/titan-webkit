@@ -1,0 +1,69 @@
+#!/bin/sh
+# Start the WebKit browser (titan-webkit-app, private/titan-web.md) in the Wayland session as the
+# unprivileged "browser" user, as titan-chromium does for Chromium: its runtime directory, the
+# compositor's socket and the PipeWire-Pulse socket opened to it (ACLs, a bind mount). WebKit's
+# own sandbox (bubblewrap) then confines the page processes.
+#
+# The first time, titan-web's bookmarks, history and settings (root's, the Chromium front end's)
+# are copied for it. Passkeys need nothing more: the browser group may use FIDO keys
+# (70-titan-fido.rules), wake the NFC bridge (/run/titan-fido-nfc) and, in the bluetooth group,
+# scan for a phone (QR code passkeys).
+#
+# In the session user's own session (not root; docs/desktop.md, "The session user") it runs as
+# that user, with its runtime directory, D-Bus and PipeWire, and needs none of that: WebKit's
+# sandbox still confines the pages, and the titan group gives it the FIDO keys and the bridge.
+set -e
+U=browser
+APP=/usr/local/libexec/titan-webkit-app
+if [ "$(id -u)" != 0 ]; then
+	exec env PAN_MESA_DEBUG=noafbc "$APP" "$@"
+fi
+if ! id -u "$U" >/dev/null 2>&1; then
+	echo "titan-webkit: user $U missing (see docs/desktop.md)" >&2
+	exit 1
+fi
+: "${XDG_RUNTIME_DIR:?not in a Wayland session}"
+case "${WAYLAND_DISPLAY:-wayland-0}" in
+	/*) sock=$WAYLAND_DISPLAY ;;
+	*) sock=$XDG_RUNTIME_DIR/${WAYLAND_DISPLAY:-wayland-0} ;;
+esac
+uid=$(id -u "$U")
+home=$(getent passwd "$U" | cut -d: -f6)
+rt=/run/user/$uid
+install -d -m 700 -o "$U" -g "$U" "$rt"
+setfacl -m "u:$U:x" "$XDG_RUNTIME_DIR"
+setfacl -m "u:$U:rw" "$sock"
+# the compositor's socket inside the browser user's own runtime directory: WebKit's sandbox
+# gives the page processes only $XDG_RUNTIME_DIR/$WAYLAND_DISPLAY (an absolute path elsewhere,
+# as titan-chromium passes, left them with no display: "cannot open display", a crash)
+wl=$rt/wayland-0
+if [ "$(stat -c %i "$sock")" != "$(stat -c %i "$wl" 2>/dev/null)" ]; then
+	while findmnt -rn "$wl" >/dev/null 2>&1; do umount "$wl"; done
+	[ -e "$wl" ] || { : >"$wl"; chown "$U:$U" "$wl"; }
+	mount --bind "$sock" "$wl"
+fi
+pulse=/run/titan-browser-pulse
+src=$XDG_RUNTIME_DIR/pulse/native
+if [ -S "$src" ]; then
+	install -d -m 750 -o root -g "$U" "$pulse"
+	if [ "$(stat -c %i "$src")" != "$(stat -c %i "$pulse/native" 2>/dev/null)" ]; then
+		while findmnt -rn "$pulse/native" >/dev/null 2>&1; do umount "$pulse/native"; done
+		[ -e "$pulse/native" ] || : >"$pulse/native"
+		mount --bind "$src" "$pulse/native"
+	fi
+fi
+# titan-web's bookmarks, history and settings, once
+mine=$home/.local/share/titan-webkit
+theirs=$HOME/.local/share/titan-web
+if [ ! -e "$mine/bookmarks.json" ] && [ -d "$theirs" ]; then
+	install -d -o "$U" -g "$U" "$home/.local" "$home/.local/share" "$mine"
+	for f in bookmarks.json history.json settings.json; do
+		[ -f "$theirs/$f" ] && install -m 600 -o "$U" -g "$U" "$theirs/$f" "$mine/$f"
+	done
+fi
+exec runuser -u "$U" -- env -i \
+	HOME="$home" USER="$U" LOGNAME="$U" PATH=/usr/bin:/bin \
+	PAN_MESA_DEBUG=noafbc \
+	LANG="${LANG:-C.UTF-8}" XDG_RUNTIME_DIR="$rt" WAYLAND_DISPLAY=wayland-0 \
+	PULSE_SERVER="unix:$pulse/native" \
+	dbus-run-session -- "$APP" "$@"

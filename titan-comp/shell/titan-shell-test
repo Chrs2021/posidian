@@ -1,0 +1,651 @@
+#!/usr/bin/python3
+"""titan-shell-test: milestone 0's clients for titan-comp (private/compositor-plan.md).
+
+    titan-shell-test panel   a wlr-layer-shell panel along the top (32 px, its exclusive
+                             zone), see-through: the app's own background runs on behind
+                             it (edge to edge, titan_ui4.EDGE_TOP), three glass pills: on the
+                             left the date and, with something in the jack, headphones; the
+                             clock in the middle; on the right the signal (the cell's bars,
+                             Wi-Fi, a shield while a VPN is up), which opens quick settings
+                             (a popover that must slide left to stay on screen)
+    titan-shell-test app [TITLE [WALLPAPER]]
+                             a titan_ui4 window: droplets the demo pokes (the GPU water
+                             shader, for the frame rate), and popovers from the bottom
+                             corners that must flip up and slide in (Weston 10 put them off
+                             the screen, so the apps avoid popovers)
+
+    titan-shell-test controls
+                             a titan_ui4 window showing the water checkboxes (on and
+                             off; the third toggles by itself every 2.5 s, so its liquid
+                             can be caught filling) and a radio group
+
+    titan-shell-test foundation
+                             the Rust port's first check page (titan-ui-demo foundation draws
+                             the same): a title in the theme, the board's three wallpapers and
+                             its 36 icons, over the Home wallpaper
+
+    titan-shell-test droplets
+                             the Rust port's droplet check (titan-ui-demo droplets draws the
+                             same): still, pressed at the rim, pushed in the middle, and two
+                             in a glass panel, one leaning, all held still
+
+    titan-shell-test glass
+                             the Rust port's glass button check (titan-ui-demo glass draws the
+                             same): the kinds, a toggle, icons, pressed, sloshing, disabled,
+                             and squeezed in a panel, all held still
+
+    titan-shell-test frame | dialog
+                             the Rust port's app frame check (titan-ui-demo frame and dialog
+                             draw the same): the header with actions, a choice, a panel with
+                             a section and rows; dialog: a question over it
+
+    titan-shell-test water | water2
+                             the Rust port's water controls check (titan-ui-demo water and
+                             water2 draw the same), all held still: the navigation, checkboxes
+                             (one caught filling), sliders (one held); the pill stretched
+                             mid-travel, a radio group (a ring pressed, the choice between
+                             rows), a scrolled page with its bar showing
+
+TITAN_SHELL_TEST_POPOVER=left|right (app) or panel opens that popover by itself after
+TITAN_SHELL_TEST_POPOVER_AT seconds (default 3): screenshots without a finger.
+TITAN_SHELL_TEST_STATUS="cell=3,wifi=4,vpn=1,hp=1" holds the indicators (screenshots).
+TITAN_SHELL_TEST_STATIC=1: nothing moves by itself (no demo pokes, no self-toggling), for
+pixel-for-pixel comparisons.
+
+The indicators read what the Weston panel reads: the cell's bars (0-4) from /run/titan-signal
+(titan-signal; absent while the modem is off), Wi-Fi from wpa_supplicant's control socket
+(STATUS, then SIGNAL_POLL's RSSI: -55/-66/-77 dBm for 4/3/2 bars), a VPN from any interface
+that is up with DEVTYPE=wireguard, and the headphones from the jack's input switches
+(SW_HEADPHONE_INSERT or SW_LINEOUT_INSERT, EVIOCGSW). Every 3 s.
+
+gtk4-layer-shell (built for GTK 4.8: out/gtk4-layer-shell) is loaded from TITAN_LS_LIB
+(default /root/titan-comp/lib) before libwayland-client, as it requires.
+"""
+
+import ctypes
+import fcntl
+import math
+import os
+import socket
+import sys
+import time
+
+LIB = os.environ.get("TITAN_LS_LIB", "/root/titan-comp/lib")
+os.environ["GI_TYPELIB_PATH"] = os.path.join(LIB, "girepository-1.0") + (
+    ":" + os.environ["GI_TYPELIB_PATH"] if os.environ.get("GI_TYPELIB_PATH") else "")
+MODE = sys.argv[1] if len(sys.argv) > 1 else "app"
+TITLE = sys.argv[2] if len(sys.argv) > 2 else "Compositor test"
+WALL = sys.argv[3] if len(sys.argv) > 3 else None     # a board wallpaper: aurora, lagoon, dusk
+AUTO_POP = os.environ.get("TITAN_SHELL_TEST_POPOVER", "")
+AUTO_AT = float(os.environ.get("TITAN_SHELL_TEST_POPOVER_AT", "3"))
+STATIC = os.environ.get("TITAN_SHELL_TEST_STATIC") == "1"
+if MODE == "panel":
+    ctypes.CDLL(os.path.join(LIB, "libgtk4-layer-shell.so.0"))
+
+import titan_ui4 as ui  # noqa: E402
+import titan_water4 as water  # noqa: E402
+from gi.repository import Gdk, GdkPixbuf, GLib, Gtk  # noqa: E402
+
+PANEL_H = 32
+PANEL_CSS = """
+.panel-pill { border-radius: 13px; padding: 0 14px; min-height: 26px;
+  background: rgba(255,255,255,0.14); border: 1px solid rgba(255,255,255,0.34);
+  box-shadow: inset 0 1px 0 rgba(255,255,255,0.45); }
+.panel-pill label { font-size: 15px; font-weight: bold; }
+window.titan-panel { background: transparent; }
+"""
+
+
+def strip(texture, h):
+    """the top h rows of a 720-wide texture (the panel's own backdrop: water widgets stretch
+    the backdrop over their window)"""
+    loader = GdkPixbuf.PixbufLoader.new_with_type("png")
+    loader.write(texture.save_to_png_bytes().get_data())
+    loader.close()
+    pb = loader.get_pixbuf()
+    return Gdk.Texture.new_for_pixbuf(pb.new_subpixbuf(0, 0, pb.get_width(), h))
+
+
+def popover_menu(parent, items):
+    pop = Gtk.Popover()
+    box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=4)
+    for m in ("top", "bottom", "start", "end"):
+        getattr(box, "set_margin_" + m)(8)
+    for text in items:
+        b = Gtk.Button(label=text)
+        b.connect("clicked", lambda b, t=text: (print("chose", t, flush=True), pop.popdown()))
+        box.append(b)
+    pop.set_child(box)
+    pop.set_parent(parent)
+    return pop
+
+
+# ---- the indicators' sources ----
+
+def read_cell():
+    try:
+        with open("/run/titan-signal") as f:
+            return int(f.read().strip() or 0)
+    except (OSError, ValueError):
+        return None                     # the modem is off
+
+
+def wpa(iface, cmd):
+    """one request on wpa_supplicant's control socket"""
+    me = "/tmp/titan-panel-wpa-%d" % os.getpid()
+    s = socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM)
+    try:
+        try:
+            os.unlink(me)
+        except OSError:
+            pass
+        s.bind(me)
+        s.settimeout(0.5)
+        s.connect("/run/wpa_supplicant/" + iface)
+        s.send(cmd.encode())
+        return s.recv(4096).decode(errors="replace")
+    except OSError:
+        return ""
+    finally:
+        s.close()
+        try:
+            os.unlink(me)
+        except OSError:
+            pass
+
+
+def read_wifi(iface="wlan0"):
+    if "wpa_state=COMPLETED" not in wpa(iface, "STATUS"):
+        return 0
+    for line in wpa(iface, "SIGNAL_POLL").splitlines():
+        if line.startswith("RSSI="):
+            rssi = int(line[5:])
+            return 4 if rssi >= -55 else 3 if rssi >= -66 else 2 if rssi >= -77 else 1
+    return 1
+
+
+def read_vpn():
+    try:
+        for n in os.listdir("/sys/class/net"):
+            d = "/sys/class/net/" + n
+            with open(d + "/uevent") as f:
+                if "DEVTYPE=wireguard" not in f.read():
+                    continue
+            with open(d + "/flags") as f:
+                if int(f.read().strip(), 16) & 1:
+                    return True
+    except OSError:
+        pass
+    return False
+
+
+def read_headphones():
+    """the jack's switches: headphones or line out in"""
+    sw_bytes = 2
+    eviocgsw = (2 << 30) | (sw_bytes << 16) | (ord("E") << 8) | 0x1b
+    try:
+        for e in sorted(os.listdir("/sys/class/input")):
+            if not e.startswith("event"):
+                continue
+            with open("/sys/class/input/%s/device/name" % e) as f:
+                name = f.read()
+            if "Jack" not in name and "ACCDET" not in name:
+                continue
+            fd = os.open("/dev/input/" + e, os.O_RDONLY | os.O_NONBLOCK)
+            try:
+                bits = fcntl.ioctl(fd, eviocgsw, bytes(sw_bytes))
+            finally:
+                os.close(fd)
+            v = int.from_bytes(bits, "little")
+            return bool(v & (1 << 2) or v & (1 << 6))   # SW_HEADPHONE_INSERT, SW_LINEOUT_INSERT
+    except OSError:
+        pass
+    return False
+
+
+def read_status():
+    held = os.environ.get("TITAN_SHELL_TEST_STATUS")
+    if held:
+        v = dict(kv.split("=") for kv in held.split(",") if "=" in kv)
+        cell = v.get("cell")
+        return {"cell": None if cell in (None, "off") else int(cell), "wifi": int(v.get("wifi", 0)),
+                "vpn": v.get("vpn") == "1", "hp": v.get("hp") == "1"}
+    return {"cell": read_cell(), "wifi": read_wifi(), "vpn": read_vpn(), "hp": read_headphones()}
+
+
+# ---- the glyphs: drawn small in white, what's off dimmed ----
+
+def glyph(width, draw):
+    a = Gtk.DrawingArea()
+    a.set_content_width(width)
+    a.set_content_height(16)
+    a.set_valign(Gtk.Align.CENTER)
+    a.set_draw_func(lambda area, cr, w, h: draw(cr, w, h))
+    return a
+
+
+def draw_cell(cr, w, h, bars):
+    """four bars rising; none lit and a slash while the modem is off"""
+    for i in range(4):
+        bh = 4 + i * 3.4
+        x = 1 + i * 4.5
+        cr.set_source_rgba(1, 1, 1, 1.0 if bars is not None and i < bars else 0.32)
+        cr.rectangle(x, h - 1 - bh, 3, bh)
+        cr.fill()
+    if bars is None:
+        cr.set_source_rgba(1, 1, 1, 0.9)
+        cr.set_line_width(1.6)
+        cr.move_to(1, 2)
+        cr.line_to(w - 1, h - 1)
+        cr.stroke()
+
+
+def draw_wifi(cr, w, h, level):
+    """the fan: a dot and three arcs, as many lit as the strength"""
+    cx, cy = w / 2, h - 2
+    cr.set_line_width(2.0)
+    cr.set_line_cap(1)          # round
+    for i, r in enumerate((4.5, 8.5, 12.5)):
+        cr.set_source_rgba(1, 1, 1, 1.0 if level >= i + 2 else 0.32)
+        cr.arc(cx, cy, r, math.radians(-135), math.radians(-45))
+        cr.stroke()
+    cr.set_source_rgba(1, 1, 1, 1.0 if level >= 1 else 0.32)
+    cr.arc(cx, cy, 1.8, 0, 2 * math.pi)
+    cr.fill()
+
+
+def draw_shield(cr, w, h):
+    cr.set_source_rgba(1, 1, 1, 1)
+    cr.set_line_width(1.6)
+    cr.move_to(w / 2, 1.5)
+    cr.line_to(w - 2, 4)
+    cr.curve_to(w - 2, 10, w / 2 + 3, 13.5, w / 2, 15)
+    cr.curve_to(w / 2 - 3, 13.5, 2, 10, 2, 4)
+    cr.close_path()
+    cr.stroke()
+    cr.move_to(w / 2 - 3, 8.5)      # a check inside
+    cr.line_to(w / 2 - 0.5, 11)
+    cr.line_to(w / 2 + 3.5, 6)
+    cr.stroke()
+
+
+def draw_headphones(cr, w, h):
+    cr.set_source_rgba(1, 1, 1, 1)
+    cr.set_line_width(1.8)
+    cr.arc(w / 2, 9, w / 2 - 2.5, math.pi, 2 * math.pi)
+    cr.stroke()
+    for x in (1.5, w - 5.5):
+        cr.rectangle(x, 9, 4, 6)
+        cr.fill()
+
+
+class Panel(Gtk.ApplicationWindow):
+    def __init__(self, app):
+        super().__init__(application=app, title="titan-panel")
+        from gi.repository import Gtk4LayerShell as LS
+        ui.install_theme(self.get_display())
+        ui.add_css(self.get_display(), PANEL_CSS)
+        LS.init_for_window(self)
+        LS.set_layer(self, LS.Layer.TOP)
+        LS.set_namespace(self, "titan-panel")
+        for e in (LS.Edge.TOP, LS.Edge.LEFT, LS.Edge.RIGHT):
+            LS.set_anchor(self, e, True)
+        LS.set_exclusive_zone(self, PANEL_H)
+        LS.set_keyboard_mode(self, LS.KeyboardMode.NONE)
+        self.set_default_size(720, PANEL_H)
+        self.add_css_class("titan-panel")       # see-through: only the pills
+        self.wall = strip(ui.wallpaper_texture(), PANEL_H)
+        root = Gtk.Overlay()
+        root.set_child(Gtk.Box())
+        row = Gtk.CenterBox()
+
+        def pill(*children, start=0, end=0):
+            p = Gtk.Box(spacing=8, valign=Gtk.Align.CENTER)
+            p.add_css_class("panel-pill")
+            p.set_margin_top(3)
+            p.set_margin_bottom(3)
+            p.set_margin_start(start)
+            p.set_margin_end(end)
+            for c in children:
+                p.append(c)
+            return p
+
+        # left: the date, and headphones while something is in the jack
+        self.date = ui.label("", xalign=0.0)
+        self.hp = glyph(18, draw_headphones)
+        row.set_start_widget(pill(self.date, self.hp, start=8))
+        # middle: the clock
+        self.clock = ui.label("", "titan-title", xalign=0.5)
+        row.set_center_widget(pill(self.clock))
+        # right: the signal, one pill: the cell's bars, Wi-Fi, a shield while a VPN is up
+        self.status = read_status()
+        self.cell = glyph(18, lambda cr, w, h: draw_cell(cr, w, h, self.status["cell"]))
+        self.wifi = glyph(20, lambda cr, w, h: draw_wifi(cr, w, h, self.status["wifi"]))
+        self.vpn = glyph(14, draw_shield)
+        signal = pill(self.cell, self.wifi, self.vpn, end=8)
+        # tapped: quick settings
+        pop = popover_menu(signal, ["Wi-Fi", "Bluetooth", "Do not disturb", "Settings"])
+        tap = Gtk.GestureClick()
+        tap.connect("released", lambda g, n, x, y: pop.popup())
+        signal.add_controller(tap)
+        if AUTO_POP == "panel":
+            GLib.timeout_add(int(AUTO_AT * 1000), lambda: pop.popup() or False)
+        row.set_end_widget(signal)
+        self.show_status()
+        GLib.timeout_add_seconds(3, self.poll_status)
+        root.add_overlay(row)
+        self.set_child(root)
+        self.tick()
+        GLib.timeout_add_seconds(1, self.tick)
+
+    def tick(self):
+        self.clock.set_text(time.strftime("%H:%M"))
+        self.date.set_text(time.strftime("%a %-d %b"))
+        return True
+
+    def show_status(self):
+        st = self.status
+        self.hp.set_visible(st["hp"])
+        self.wifi.set_visible(st["wifi"] > 0)
+        self.vpn.set_visible(st["vpn"])
+        for g in (self.cell, self.wifi):
+            g.queue_draw()
+
+    def poll_status(self):
+        new = read_status()
+        if new != self.status:
+            self.status = new
+            self.show_status()
+        return True
+
+    def adopt_one(self, widget):
+        if hasattr(widget, "set_backdrop") and getattr(widget, "backdrop", None) is None:
+            widget.set_backdrop(self.wall, self)
+
+    def drop_one(self, widget):
+        pass
+
+
+def build_app(app):
+    win = ui.AppWindow(app, TITLE, "titan-comp milestone 0", wallpaper=WALL)
+    drops = Gtk.Box(spacing=8, halign=Gtk.Align.CENTER)
+    droplets = []
+    for icon in ("play", "search", "refresh"):
+        d = water.Droplet(ui.ICONS[icon])
+        droplets.append(d)
+        drops.append(d)
+    win.body.append(drops)
+    if not STATIC:
+        water.demo_poker(droplets, interval_ms=600, hold_ms=300)
+    panel = water.panel()
+    panel.inner.append(water.WaterSlider("Level", 40.0))   # inside the panel's padding
+    win.body.append(panel)
+    spacer = Gtk.Box()
+    spacer.set_vexpand(True)
+    win.body.append(spacer)
+    corners = Gtk.Box(spacing=12)
+    corners.set_margin_bottom(12)
+    left = ui.GlassButton("Menu here")
+    right = ui.GlassButton("And here")
+    right.set_hexpand(True)
+    right.set_halign(Gtk.Align.END)
+    for b, items in ((left, ["Open", "Share", "Rename", "Delete"]),
+                     (right, ["Small", "Medium", "Large", "Huge", "Enormous"])):
+        pop = popover_menu(b, items)
+        pop.set_position(Gtk.PositionType.BOTTOM)       # below a bottom button: must flip
+        b.connect("clicked", lambda b, p=pop: p.popup())
+        if AUTO_POP == ("left" if b is left else "right"):
+            GLib.timeout_add(int(AUTO_AT * 1000), lambda p=pop: p.popup() or False)
+        corners.append(b)
+    win.body.append(corners)
+    return win
+
+
+def build_controls(app):
+    win = ui.AppWindow(app, "Checkboxes", "titan_water4 controls", wallpaper=WALL or "lagoon")
+    checks = water.panel((8, 18, 8, 18))
+    rows = [("Wi-Fi", "Connected to Home", True), ("Bluetooth", "Off", False),
+            ("Do not disturb", "Toggles by itself", False), ("Location", "Uses GPS", True)]
+    for label, hint, on in rows:
+        ck = water.WaterCheck(label, hint, on)
+        checks.inner.append(ck)
+        if label == "Do not disturb" and not STATIC:
+            GLib.timeout_add(2500, lambda c=ck: c.toggle() or True)
+    win.body.append(checks)
+    radios = water.panel((12, 18, 10, 18))
+    rd = water.WaterRadio("Screen timeout", [("30 seconds", "Saves the most"), ("1 minute", "Default"),
+                                             ("Never", "Charging only")], 1)   # (name, note) pairs
+    rd.set_backdrop(win.wall, win)         # as titan-controls4 does: its rings refract it
+    radios.inner.append(rd)
+    win.body.append(radios)
+    return win
+
+
+def build_foundation(app):
+    win = Gtk.ApplicationWindow(application=app, title="Foundation")
+    win.set_decorated(False)
+    win.add_css_class("titan-app")
+    ui.install_theme(win.get_display())
+    win.set_size_request(720, 720)
+    root = Gtk.Overlay()
+    root.set_child(water.Wallpaper(ui.wallpaper_texture(720, 720)))
+    col = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=16, halign=Gtk.Align.CENTER,
+                  valign=Gtk.Align.CENTER)
+    col.append(ui.label("Foundation", "titan-title", xalign=0.5))
+    walls = Gtk.Box(spacing=12, halign=Gtk.Align.CENTER)
+    for name in ("aurora", "lagoon", "dusk"):
+        pic = Gtk.Picture.new_for_paintable(water.wallpaper_texture(name, 200, 110))
+        pic.set_content_fit(Gtk.ContentFit.FILL)
+        pic.set_can_shrink(True)
+        pic.set_size_request(200, 110)
+        walls.append(pic)
+    col.append(walls)
+    grid = Gtk.Grid(column_spacing=8, row_spacing=8, halign=Gtk.Align.CENTER)
+    for i, name in enumerate(sorted(ui.ICONS)):
+        tex, px = water.icon_texture(ui.ICONS[name], size=40)
+        pic = Gtk.Picture.new_for_paintable(tex)
+        pic.set_content_fit(Gtk.ContentFit.FILL)
+        pic.set_can_shrink(True)
+        pic.set_size_request(px, px)
+        grid.attach(pic, i % 9, i // 9, 1, 1)
+    col.append(grid)
+    root.add_overlay(col)
+    win.set_child(root)
+    return win
+
+
+def droplet_states(win, wall):
+    """the droplets of the check page, in fixed states (nothing animates)"""
+    def make(icon, poke=None, lean=None, steps=12):
+        d = water.Droplet(ui.ICONS[icon])
+        d.set_backdrop(wall, win)
+        if lean:
+            d.up = lean
+            d.mem.set_lean(-lean[0], -lean[1])
+            d.mem.o[:] = d.mem.rest
+        if poke:
+            d.mem.poke_at(poke[0], poke[1], water.R)
+            for _ in range(steps):
+                d.mem.step(1 / 60)
+        return d
+    return [make("play"), make("search", poke=(40, 12)), make("refresh", poke=(3, -2)),
+            make("drop"), make("sound", lean=(0.4, -0.6))]
+
+
+def build_droplets(app):
+    win = Gtk.ApplicationWindow(application=app, title="Droplets")
+    win.set_decorated(False)
+    win.add_css_class("titan-app")
+    ui.install_theme(win.get_display())
+    win.set_size_request(720, 720)
+    wall = ui.wallpaper_texture(720, 720)
+    root = Gtk.Overlay()
+    root.set_child(water.Wallpaper(wall))
+    col = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=24, halign=Gtk.Align.CENTER,
+                  valign=Gtk.Align.CENTER)
+    d = droplet_states(win, wall)
+    top = Gtk.Box(spacing=8, halign=Gtk.Align.CENTER)
+    for x in d[:3]:
+        top.append(x)
+    col.append(top)
+    p = water.panel((12, 18, 12, 18))
+    inner = Gtk.Box(spacing=8, halign=Gtk.Align.CENTER)
+    for x in d[3:]:
+        inner.append(x)
+    p.inner.append(inner)
+    col.append(p)
+    root.add_overlay(col)
+    win.set_child(root)
+    return win
+
+
+def glass_states(win, wall):
+    """the glass buttons of the check page, in fixed states (nothing animates): rows of
+    (label, icon, kind, height, toggle, hold (squash, fill, ripple, phase), tilt, sensitive)"""
+    def make(label=None, icon=None, kind="", height=52, toggle=False, hold=None, tilt=None,
+             sensitive=True):
+        b = ui.GlassButton(label, icon=ui.ICONS[icon] if icon else None, kind=kind,
+                           height=height, toggle=toggle, active=toggle)
+        b.set_backdrop(wall, win)
+        if hold:
+            b.sq.x, b.fill.x, b.wave.x, b.phase = hold
+        if tilt:
+            b.up = tilt
+        b.set_sensitive(sensitive)
+        return b
+    return [[make("Clear"), make("Suggested", kind="suggested"), make("Delete", kind="destructive")],
+            [make("Lit", toggle=True), make(icon="search"), make("Refresh", icon="refresh")],
+            [make("Pressed", hold=(1, 0.72, 8, 40)),
+             make("Sloshing", hold=(0.3, 0.85, 12, 100), tilt=(0.4, -0.6)),
+             make("Disabled", sensitive=False)],
+            [make("In a panel", height=46), make("A label much too long for its share", height=46),
+             make("Play", icon="play", height=46)]]
+
+
+def build_glass(app):
+    win = Gtk.ApplicationWindow(application=app, title="Glass")
+    win.set_decorated(False)
+    win.add_css_class("titan-app")
+    ui.install_theme(win.get_display())
+    win.set_size_request(720, 720)
+    wall = ui.wallpaper_texture(720, 720)
+    root = Gtk.Overlay()
+    root.set_child(water.Wallpaper(wall))
+    col = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=18, valign=Gtk.Align.CENTER)
+    col.set_margin_start(30)
+    col.set_margin_end(30)
+    rows = glass_states(win, wall)
+    for r in rows[:3]:
+        box = Gtk.Box(spacing=12, halign=Gtk.Align.CENTER)
+        for b in r:
+            box.append(b)
+        col.append(box)
+    p = water.panel((12, 18, 12, 18))
+    box = Gtk.Box(spacing=12, homogeneous=True)
+    for b in rows[3]:
+        box.append(b)
+    p.inner.append(box)
+    col.append(p)
+    root.add_overlay(col)
+    win.set_child(root)
+    return win
+
+
+def build_frame(app, dialog=False):
+    win = ui.AppWindow(app, "Frame", "titan_ui4's app frame")
+    win.header.add_action(ui.GlassButton(icon=ui.ICONS["search"], height=46))
+    win.header.add_action(ui.RoundButton("refresh"))
+    win.body.append(ui.Choice(["Day", "Week", "Month", "Year"], selected=1, expand=True))
+    p = water.panel((8, 18, 8, 18), spacing=8)
+    p.inner.append(ui.section("A section"))
+    p.inner.append(ui.row("A row", ui.GlassButton("Action", height=46), hint="With a hint under it"))
+    p.inner.append(ui.row("Another row", ui.Choice(["S", "M", "L"], selected=2)))
+    win.body.append(p)
+    if dialog:
+        win.confirm("Delete this message?", "It can't be brought back.", ok="Delete")
+    return win
+
+
+TABS = [("Photos", "photo"), ("Music", "sound"), ("Radio", "radio")]
+
+
+def build_water(app):
+    """the water controls in fixed states (nothing animates): the navigation, checkboxes (one
+    caught filling) and sliders (one held, its value bubble up)"""
+    win = ui.AppWindow(app, "Water", "titan_water4 controls", wallpaper="lagoon")
+    win.body.append(water.NavSlider([(n, ui.ICONS[i]) for n, i in TABS], 1))
+    checks = water.panel((4, 18, 4, 18))
+    checks.inner.append(water.WaterCheck("Wi-Fi", "Connected to Home", True))
+    checks.inner.append(water.WaterCheck("Bluetooth"))
+    half = water.WaterCheck("Location", "Caught filling")
+    half.fill.x, half.fill.v, half.phase = 0.6, 1.5, 10.0
+    checks.inner.append(half)
+    win.body.append(checks)
+    sliders = water.panel((2, 18, 6, 18))
+    sliders.inner.append(water.WaterSlider("Brightness", 40.0))
+    held = water.WaterSlider("Volume", 70.0)
+    held.grab.snap(1.0)
+    held.sd = {"x0": 0.0, "lv": 70.0, "lt": 0, "vel": 0.0}
+    held.skin.poke = (0.0, -0.5, 0.7, 0.0)
+    for _ in range(12):
+        held.skin.step(1 / 60)
+    sliders.inner.append(held)
+    win.body.append(sliders)
+    return win
+
+
+def build_water2(app):
+    """more, in fixed states: the navigation's pill stretched mid-travel, a radio group (a ring
+    pressed, the choice between rows) and a scrolled page with its bar showing"""
+    win = ui.AppWindow(app, "Water", "more titan_water4 controls", wallpaper="dusk")
+    nav = water.NavSlider([(n, ui.ICONS[i]) for n, i in TABS], 0)
+    win.body.append(nav)
+    radios = water.panel((12, 18, 10, 18))
+    rd = water.WaterRadio("Screen timeout", [("30 seconds", "Saves the most"), ("1 minute", "Default"),
+                                             ("Never", "Charging only")], 1)
+    rd.blob.x = 1.6
+    rd.ring_skins[0].poke = (0.0, 0.0, 0.5, 0.14)
+    for _ in range(12):
+        rd.ring_skins[0].step(1 / 60)
+    radios.inner.append(rd)
+    win.body.append(radios)
+    rows = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
+    for i in range(14):
+        rows.append(ui.row("Row %d" % (i + 1), hint="In a scrolled page"))
+    sc = ui.scroll(rows)
+    win.body.append(sc)
+
+    def hold():
+        # once laid out: the pill held stretched, the bar held showing
+        nav.laid = nav.get_width()
+        nav.L.x, nav.Rt.x, nav.sq.x, nav.tilt.x, nav.wave.x, nav.phase = 120, 420, 0.3, 0.3, 2.5, 12
+        nav.queue_draw()
+        bar = sc.bar
+        bar.op.snap(1.0)
+        bar.wide.snap(bar.W_REST)
+        if bar.fade:
+            GLib.source_remove(bar.fade)
+            bar.fade = 0
+        bar.queue_draw()
+        return False
+    GLib.timeout_add(1500, hold)
+    return win
+
+
+def main():
+    # TITAN_SHELL_TEST_APP_ID: another app's id (waydroid.test: a stand-in for Android's window);
+    # also the program name, which GTK sends as the app_id when there's no D-Bus session
+    if os.environ.get("TITAN_SHELL_TEST_APP_ID"):
+        GLib.set_prgname(os.environ["TITAN_SHELL_TEST_APP_ID"])
+    app = Gtk.Application(application_id=os.environ.get("TITAN_SHELL_TEST_APP_ID") or
+                          ("org.titanpocket.ShellTest" + MODE.title() + "".join(c for c in TITLE if c.isalnum())))
+    build = {"panel": Panel, "controls": build_controls, "foundation": build_foundation,
+             "droplets": build_droplets, "glass": build_glass,
+             "frame": build_frame, "dialog": lambda a: build_frame(a, True),
+             "water": build_water, "water2": build_water2}.get(MODE, build_app)
+    app.connect("activate", lambda a: build(a).present())
+    app.run([])
+
+
+if __name__ == "__main__":
+    main()

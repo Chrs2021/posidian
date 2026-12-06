@@ -1,0 +1,29 @@
+[package]
+name = "titan-wifi"
+version = "0.1.0"
+edition = "2024"
+description = "the Wi-Fi settings app, with the VPN tab"
+license = "GPL-2.0-or-later"
+publish = false
+
+[[bin]]
+name = "titan-wifi-gui"
+path = "src/main.rs"
+
+[dependencies]
+gtk = { package = "gtk4", version = "0.9", features = ["v4_8"] }
+serde_json = "1"
+hmac = "0.12"
+pbkdf2 = { version = "0.12", default-features = false, features = ["hmac"] }
+sha1 = "0.10"
+libc = "0.2"
+titan-ui = { path = "../titan-ui" }
+titan-session = { path = "../titan-session" }
+gst = { package = "gstreamer", version = "0.23", features = ["v1_22"] }
+gst-app = { package = "gstreamer-app", version = "0.23", features = ["v1_22"] }
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 4
+strip = true

@@ -1,0 +1,13 @@
+[package]
+name = "titan-session"
+version = "0.1.0"
+edition = "2021"
+description = "The Titan Pocket's session user, for the root services: who it is, its runtime directory and home, running programs as it, sharing a file with the titan group"
+publish = false
+
+[lib]
+name = "titan_session"
+path = "src/lib.rs"
+
+[dependencies]
+libc = "0.2"

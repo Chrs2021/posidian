@@ -1,0 +1,18 @@
+# The phone's own vendor files (Wi-Fi, Bluetooth and FM firmware, the speaker preset, the GPS
+# patch, the camera's and video encoder's tables), copied from its Android vendor partition into
+# /var/lib/titan-vendor/firmware before anything loads firmware: the community edition's
+# /lib/firmware links to them there (titan-vendor-files; build-slim.sh COMMUNITY=1). Once they're
+# all there it does nothing.
+[Unit]
+Description=Copy this phone's own vendor files
+DefaultDependencies=no
+After=local-fs.target
+Before=sysinit.target systemd-udev-trigger.service systemd-modules-load.service titan-wifi.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/local/sbin/titan-vendor-files boot
+
+[Install]
+WantedBy=sysinit.target

@@ -1,0 +1,10 @@
+[Unit]
+Description=Titan Pocket keyboard Alt-layer symbols on the console
+After=console-setup.service systemd-vconsole-setup.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/bin/titan-keymap /dev/tty1
+
+[Install]
+WantedBy=multi-user.target

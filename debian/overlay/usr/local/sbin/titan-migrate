@@ -1,0 +1,48 @@
+#!/bin/sh
+# titan-migrate: the first boot of a system image (docs/mainline.md, "Image mode") on a phone that
+# ran the classic root until now. The phone's data comes over from that root, which is at /sysroot
+# in an image boot, into the image's state (/home, /var, /root and /etc's overlay), each file's
+# owner and group matched by name: the new system's user and group IDs differ (pocket was 1001,
+# is 1000). Runs once (titan-migrate.service); the classic root itself is only read.
+#
+# What comes over:
+#   /home/*        the homes of users the new system has (others would land on whatever user
+#                  has their old number)
+#   /root          root's files
+#   /var/lib/...   our services' state, Bluetooth pairings, the browser's profile, the mixer
+#   /var/log/...   our logs (the boot and sleep records)
+#   /etc/...       what makes it this phone: its SSH host keys, time zone, Home and Display
+#                  settings (weston.ini), Wi-Fi networks, VPN, network links; the machine ID is
+#                  set before the first boot (systemd reads it before any unit runs)
+set -u
+S=/sysroot
+DONE=/var/lib/titan-migrated
+[ -d $S/home ] && [ -d $S/etc ] || exit 0
+[ -e $DONE ] && exit 0
+
+list=$(mktemp)
+for d in $S/home/*; do
+	[ -d "$d" ] || continue
+	u=$(basename "$d")
+	if getent passwd "$u" >/dev/null; then echo "home/$u"; else echo "titan-migrate: /home/$u left behind (no such user here)" >&2; fi
+done > "$list"
+for p in root \
+	var/lib/titan-* var/lib/bluetooth var/lib/browser var/lib/alsa var/lib/systemd/linger \
+	var/log/titan-* \
+	etc/ssh/ssh_host_* etc/localtime etc/timezone etc/xdg/weston/weston.ini \
+	etc/wpa_supplicant etc/wireguard etc/systemd/network etc/titan etc/titan-*.conf; do
+	# (an unmatched pattern stays as written, and isn't there)
+	for f in $S/$p; do [ -e "$f" ] || [ -L "$f" ] && echo "${f#$S/}"; done
+done >> "$list"
+
+echo "titan-migrate: $(wc -l < "$list") paths from the classic root" >&2
+# Read in the classic root's own system (chroot), so each owner is written by the name it has
+# there; extracted here (as root), tar gives each file this system's user of that name. The
+# classic root is only read.
+if chroot $S tar -C / -cpf - -T - < "$list" | tar -C / -xpf -; then
+	date > $DONE
+	echo "titan-migrate: done" >&2
+else
+	echo "titan-migrate: the copy failed; it runs again next boot" >&2
+fi
+rm -f "$list"

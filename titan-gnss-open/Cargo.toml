@@ -1,0 +1,15 @@
+[package]
+name = "titan-gnss-open"
+version = "0.1.0"
+edition = "2021"
+description = "GPS positions for gpsd with no libmnl: titan-gps-probe driven with our own session, snapshot fixes from the chip's code phases"
+license = "GPL-2.0-or-later"
+
+[dependencies]
+
+[profile.release]
+opt-level = 3
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = true

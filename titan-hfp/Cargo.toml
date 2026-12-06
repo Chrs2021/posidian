@@ -1,0 +1,23 @@
+[package]
+name = "titan-hfp"
+version = "0.1.0"
+edition = "2024"
+description = "Bluetooth headsets for calls: the HFP Audio Gateway (BlueZ profile, AT commands, SCO) between a headset and titan-ims"
+license = "GPL-2.0-or-later"
+publish = false
+
+[[bin]]
+name = "titan-hfp"
+path = "src/main.rs"
+
+[dependencies]
+zbus = "4"
+libc = "0.2"
+serde_json = "1"
+
+[profile.release]
+opt-level = "s"
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = true

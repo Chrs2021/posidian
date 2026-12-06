@@ -1,0 +1,7 @@
+# SPDX-License-Identifier: GPL-2.0-or-later
+# Titan Pocket, WirePlumber 0.5 (Debian 13): the hand-made loudspeaker sink
+# (pipewire.conf.d/50-titan-speaker.conf.direct) rather than the UCM profile (51-titan.conf).
+# Not loaded (.off): since 2026-11-29 the UCM profile is the default (docs/audio.md, "PipeWire
+# on the UCM profile"). To go back, rename this file to .conf and 50-titan-speaker.conf.direct
+# to .conf, and restart pipewire, wireplumber and pipewire-pulse for the session user.
+wireplumber.profiles = { main = { monitor.alsa = disabled } }

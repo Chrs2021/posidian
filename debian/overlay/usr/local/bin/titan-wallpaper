@@ -1,0 +1,483 @@
+#!/usr/bin/python3
+"""
+titan-wallpaper: display settings for the Titan Pocket (GTK 4, titan_ui4): screen
+brightness and the wallpaper. In the dock as "Display".
+
+Brightness: a slider applied live through titan-brightness, which keeps the
+level in /var/lib/titan-display/brightness; the slider follows changes made
+elsewhere (brightness shortcuts from the Input panel, the CLI).
+
+Wallpaper: shows the images in the wallpaper folders plus a few solid colors,
+for Home or for the lock screen. For Home, picking
+one writes background-image / background-type / background-color in the
+[shell] section of the Weston config in effect (~/.config/weston.ini if it
+exists, else /etc/xdg/weston/weston.ini) and sends SIGUSR1 to the panel
+client (weston-desktop-shell, Titan Pocket build), which redraws the
+background without restarting. For the lock screen it writes one key,
+[shell] lock-wallpaper: "home" (Same as Home, the default), a wallpaper's
+name, an image's path or a colour; the lock screen reads it each time it
+comes up.
+"""
+import os
+import signal
+import subprocess
+import sys
+import time
+
+import titan_ui4 as ui
+import titan_water4 as water
+import gi  # noqa: E402
+
+gi.require_version("GdkPixbuf", "2.0")
+from gi.repository import Gdk, GdkPixbuf, Gio, GLib, Gtk  # noqa: E402
+import cairo  # noqa: E402,F401
+
+DIRS = ["/usr/local/share/backgrounds", "/usr/share/backgrounds",
+        "/usr/share/wallpapers", os.path.expanduser("~/Pictures")]
+EXTRA = ["/usr/share/weston/pattern.png", "/usr/share/weston/background.png"]
+EXTS = (".png", ".jpg", ".jpeg", ".webp")
+COLORS = [("Midnight", "0xff101820"), ("Graphite", "0xff2b2d31"),
+          ("Navy", "0xff002244"), ("Forest", "0xff1e3a2b"),
+          ("Plum", "0xff3b2346"), ("Slate", "0xff4a5568")]
+THUMB = 200
+TITAN_BRIGHTNESS = "/usr/local/bin/titan-brightness"
+BRIGHTNESS_STATE = "/var/lib/titan-display/brightness"
+BRIGHTNESS_DEFAULT = 93
+SET_DELAY_MS = 60           # coalesce slider drags
+USER_HOLD_S = 0.6           # don't move the slider the user just touched
+
+CSS = """
+.head { font-size: 20px; font-weight: bold; }
+.tile { padding: 6px; border-radius: 20px; }
+.tile .thumb { border-radius: 14px; }
+.selected { background: rgba(255, 255, 255, 0.22);
+            box-shadow: inset 0 0 0 2px rgba(255, 255, 255, 0.9), inset 0 0 12px rgba(255, 255, 255, 0.35); }
+.caption { font-size: 15px; color: rgba(255, 255, 255, 0.85); }
+"""
+
+
+def config_path():
+    home = os.environ.get("XDG_CONFIG_HOME", os.path.expanduser("~/.config"))
+    user = os.path.join(home, "weston.ini")
+    return user if os.path.exists(user) else "/etc/xdg/weston/weston.ini"
+
+
+def set_shell_keys(path, values, which="shell"):
+    """Set (or with value None, remove) keys in [shell] (or another
+    section), keeping the rest."""
+    try:
+        lines = open(path).read().splitlines()
+    except FileNotFoundError:
+        lines = []
+    out, section, done = [], None, set()
+    shell_end = None
+    for line in lines:
+        stripped = line.strip()
+        if stripped.startswith("[") and stripped.endswith("]"):
+            if section == which:
+                shell_end = len(out)
+            section = stripped[1:-1].strip()
+            out.append(line)
+            continue
+        if section == which and "=" in stripped and not stripped.startswith("#"):
+            key = stripped.split("=", 1)[0].strip()
+            if key in values:
+                if values[key] is not None and key not in done:
+                    out.append("%s=%s" % (key, values[key]))
+                done.add(key)
+                continue
+        out.append(line)
+    if section == which:
+        shell_end = len(out)
+    missing = ["%s=%s" % (k, v) for k, v in values.items() if v is not None and k not in done]
+    if missing:
+        if shell_end is None:
+            out += ["", "[%s]" % which] + missing
+        else:
+            out[shell_end:shell_end] = missing
+    tmp = path + ".titan-new"
+    with open(tmp, "w") as f:
+        f.write("\n".join(out) + "\n")
+    os.replace(tmp, path)
+
+
+# the Home screen's wallpapers ([shell] home-wallpaper; desktop-shell.c
+# home_walls): a linear base (angle, three stops, the middle one's place) and
+# three radial washes (width, height, centre as fractions; colour; where it
+# fades out), top first
+HOME_WALLS = [
+    ("aurora", "Aurora", 160, ("#10204A", "#1B3F8F", "#23125C"), 0.5,
+     [(1.2, 0.8, 0.1, 0.0, "#2BD9C3", 0.55), (0.9, 0.7, 1.0, 0.2, "#7B5CFF", 0.60),
+      (1.1, 0.9, 0.6, 1.0, "#FF6FA8", 0.60)]),
+    ("lagoon", "Lagoon", 180, ("#0B3B5C", "#0E6A8F", "#0B2F4A"), 0.6,
+     [(1.0, 0.7, 0.0, 1.0, "#00C2D1", 0.60), (0.9, 0.8, 1.0, 0.0, "#6EE7B7", 0.55),
+      (0.8, 0.6, 0.7, 0.7, "#2563EB", 0.70)]),
+    ("dusk", "Dusk", 180, ("#3A1C5E", "#6B2A6E", "#24123F"), 0.55,
+     [(1.1, 0.7, 0.5, 0.0, "#FFB36B", 0.60), (0.9, 0.8, 0.0, 0.8, "#FF5E7E", 0.60),
+      (0.9, 0.8, 1.0, 0.9, "#6D4AFF", 0.60)]),
+]
+
+
+def _rgb(hexcolor):
+    v = int(hexcolor.lstrip("#"), 16)
+    return ((v >> 16) & 255) / 255.0, ((v >> 8) & 255) / 255.0, (v & 255) / 255.0
+
+
+def paint_home_wall(cr, wall, w, h):
+    """One of the Home wallpapers, as the shell paints it."""
+    import math
+    _, _, angle, lin, mid, radials = wall
+    a = math.radians(angle)
+    dx, dy = math.sin(a), -math.cos(a)
+    length = abs(w * dx) + abs(h * dy)
+    g = cairo.LinearGradient(w / 2 - dx * length / 2, h / 2 - dy * length / 2,
+                             w / 2 + dx * length / 2, h / 2 + dy * length / 2)
+    for at, c in ((0, lin[0]), (mid, lin[1]), (1, lin[2])):
+        g.add_color_stop_rgb(at, *_rgb(c))
+    cr.set_source(g)
+    cr.paint()
+    for rx, ry, cx, cy, c, stop in reversed(radials):
+        g = cairo.RadialGradient(0, 0, 0, 0, 0, 1)
+        g.add_color_stop_rgba(0, *_rgb(c), 1)
+        g.add_color_stop_rgba(stop, *_rgb(c), 0)
+        m = cairo.Matrix()
+        m.translate(cx * w, cy * h)
+        m.scale(rx * w, ry * h)
+        m.invert()
+        g.set_matrix(m)
+        cr.set_source(g)
+        cr.paint()
+
+
+# the Screen timeout ([core] idle-time): the session locks and the screen goes
+# off after this long without input (0: never)
+TIMEOUTS = [(30, "30 s"), (60, "1 min"), (120, "2 min"), (300, "5 min"), (0, "Never")]
+
+
+def current_idle(path):
+    section, value = None, 0
+    try:
+        for line in open(path):
+            t = line.strip()
+            if t.startswith("["):
+                section = t.strip("[]").strip()
+            elif section == "core" and t.startswith("idle-time") and "=" in t:
+                try:
+                    value = int(t.split("=", 1)[1].strip())
+                except ValueError:
+                    pass
+    except OSError:
+        pass
+    return value
+
+
+def current_home_wall(path):
+    section, value = None, "aurora"
+    try:
+        for line in open(path):
+            t = line.strip()
+            if t.startswith("["):
+                section = t.strip("[]").strip()
+            elif section == "shell" and t.startswith("home-wallpaper") and "=" in t:
+                value = t.split("=", 1)[1].strip().lower()
+    except OSError:
+        pass
+    return value
+
+
+def current_lock_wall(path):
+    """[shell] lock-wallpaper: "home" (the default: Home's), one of Home's
+    wallpapers by name, an image's path, or a colour (0xAARRGGBB)"""
+    section, value = None, "home"
+    try:
+        for line in open(path):
+            t = line.strip()
+            if t.startswith("["):
+                section = t.strip("[]").strip()
+            elif section == "shell" and t.startswith("lock-wallpaper") and "=" in t:
+                value = t.split("=", 1)[1].strip()
+    except OSError:
+        pass
+    return value
+
+
+def current_background(path):
+    image, color = None, None
+    section = None
+    try:
+        for line in open(path):
+            s = line.strip()
+            if s.startswith("["):
+                section = s.strip("[]").strip()
+            elif section == "shell" and "=" in s and not s.startswith("#"):
+                k, v = (x.strip() for x in s.split("=", 1))
+                if k == "background-image":
+                    image = v
+                elif k == "background-color":
+                    color = v
+    except OSError:
+        pass
+    return image, color
+
+
+def notify_shell():
+    """SIGUSR1 to the shell (Weston's panel client, or titan-shell): it rereads the
+    background settings."""
+    for pid in os.listdir("/proc"):
+        if not pid.isdigit():
+            continue
+        try:
+            cmd = open("/proc/%s/cmdline" % pid, "rb").read().split(b"\0")[0]
+        except OSError:
+            continue
+        if cmd.endswith(b"/weston-desktop-shell") or cmd.endswith(b"/titan-shell"):
+            try:
+                os.kill(int(pid), signal.SIGUSR1)
+            except OSError:
+                pass
+
+
+def read_brightness():
+    try:
+        return max(1, min(100, int(open(BRIGHTNESS_STATE).read())))
+    except (OSError, ValueError):
+        return BRIGHTNESS_DEFAULT
+
+
+def find_images():
+    seen, images = set(), []
+    for d in DIRS:
+        for root, _, files in os.walk(d):
+            for name in sorted(files):
+                if name.lower().endswith(EXTS):
+                    images.append(os.path.join(root, name))
+    images += [p for p in EXTRA if os.path.exists(p)]
+    return [p for p in images if not (p in seen or seen.add(p))]
+
+
+class WallpaperApp(ui.AppWindow):
+    def __init__(self, app):
+        super().__init__(app, "Display", "Brightness and wallpaper")
+        ui.add_css(self.get_display(), CSS)
+        self.config = config_path()
+
+        page = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=12)
+        page.set_margin_bottom(18)
+        page.append(self.brightness_panel())
+        page.append(self.timeout_panel())
+        # the wallpaper for Home, or for the lock screen (which can also be
+        # Home's): the tiles set the one chosen here
+        head = Gtk.Box(spacing=10)
+        sec = ui.section("Wallpaper")
+        sec.set_hexpand(True)
+        sec.set_valign(Gtk.Align.CENTER)
+        head.append(sec)
+        self.target = "home"
+        self.targets = ui.Choice(["Home", "Lock screen"], height=44, size=16)
+        self.targets.connect("changed", self.on_target)
+        head.append(self.targets)
+        page.append(head)
+        self.flow = Gtk.FlowBox(selection_mode=Gtk.SelectionMode.NONE,
+                                homogeneous=True, min_children_per_line=3,
+                                max_children_per_line=3, row_spacing=10,
+                                column_spacing=10)
+        self.flow.set_activate_on_single_click(True)
+        self.flow.connect("child-activated", self.on_pick)
+        page.append(self.flow)
+        self.body.append(ui.scroll(page))
+
+        # the lock screen's "Same as Home" (shown for the lock screen only)
+        self.same_tile = self.add_tile(ui.wallpaper_texture(THUMB, THUMB), "Same as Home",
+                                       ("same", None)).get_parent().get_parent()
+        for wall in HOME_WALLS:
+            self.add_tile(self.home_thumb(wall), wall[1], ("home", wall[0]))
+        # pictures: decoding them takes a while (~65 ms each), so the window
+        # shows first and they fill in
+        self.todo = []
+        for path in find_images():
+            pic = self.add_tile(None, os.path.splitext(os.path.basename(path))[0],
+                                ("image", path))
+            self.todo.append((pic, path))
+        if self.todo:
+            GLib.idle_add(self.load_thumb)
+        for name, value in COLORS:
+            self.add_tile(self.color_thumb(value), name, ("color", value))
+        self.mark()
+        self.header.set_subtitle("Tap a wallpaper to use it")
+
+    # ---- brightness ----
+
+    def brightness_panel(self):
+        self.pending = None
+        self.timer = 0
+        self.last_user = 0.0
+        panel = water.panel((6, 18, 8, 18))
+        self.bslider = water.WaterSlider("Brightness", read_brightness(), lo=1, hi=100)
+        self.bslider.connect("value-changed", self.on_brightness)
+        panel.inner.append(self.bslider)
+        # changes from shortcuts / the CLI
+        self.bmonitor = Gio.File.new_for_path(BRIGHTNESS_STATE).monitor_file(
+            Gio.FileMonitorFlags.WATCH_MOVES, None)
+        self.bmonitor.connect("changed", lambda *a: self.show_brightness())
+        return panel
+
+    # ---- screen timeout ----
+
+    def timeout_panel(self):
+        panel = water.panel((10, 18, 12, 18), spacing=8)
+        panel.inner.append(ui.label("Lock after", "head"))
+        now = current_idle(self.config)
+        secs = [t for t, _ in TIMEOUTS]
+        self.lock = ui.Choice([text for _, text in TIMEOUTS],
+                              secs.index(now) if now in secs else 0, expand=True,
+                              height=48, size=16)
+        self.lock.connect("changed", lambda c, i: self.on_timeout(TIMEOUTS[i][0]))
+        panel.inner.append(self.lock)
+        return panel
+
+    def on_timeout(self, secs):
+        try:
+            set_shell_keys(self.config, {"idle-time": str(secs)}, "core")
+        except OSError as e:
+            self.header.set_subtitle("Cannot save: %s" % e)
+            return
+        notify_shell()      # the compositor rereads it (reload_config)
+        self.header.set_subtitle("Locks after %s" % dict(TIMEOUTS)[secs]
+                                 if secs else "Never locks by itself")
+
+    def show_brightness(self):
+        if time.monotonic() - self.last_user < USER_HOLD_S or self.bslider.held():
+            return
+        self.bslider.set_value(read_brightness(), notify=False)
+
+    def on_brightness(self, slider, value):
+        self.last_user = time.monotonic()
+        self.pending = int(value)
+        if not self.timer:
+            self.timer = GLib.timeout_add(SET_DELAY_MS, self.apply_brightness)
+
+    def apply_brightness(self):
+        self.timer = 0
+        if self.pending is None:
+            return False
+        level, self.pending = self.pending, None
+        try:
+            proc = subprocess.Popen([TITAN_BRIGHTNESS, "set", str(level)],
+                                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            GLib.child_watch_add(GLib.PRIORITY_DEFAULT, proc.pid, lambda *a: None)
+        except OSError:
+            pass
+        return False
+
+    # ---- wallpaper ----
+
+    def image_thumb(self, path):
+        try:
+            pb = GdkPixbuf.Pixbuf.new_from_file_at_scale(path, THUMB, THUMB, False)
+        except Exception:
+            pb = GdkPixbuf.Pixbuf.new(GdkPixbuf.Colorspace.RGB, False, 8, THUMB, THUMB)
+            pb.fill(0x404040ff)
+        return Gdk.Texture.new_for_pixbuf(pb)
+
+    def load_thumb(self):
+        pic, path = self.todo.pop(0)
+        pic.set_paintable(self.image_thumb(path))
+        return bool(self.todo)
+
+    def home_thumb(self, wall):
+        return water.wallpaper_texture(wall[0], THUMB, THUMB)
+
+    def color_thumb(self, value):
+        pb = GdkPixbuf.Pixbuf.new(GdkPixbuf.Colorspace.RGB, False, 8, THUMB, THUMB)
+        pb.fill(((int(value, 16) & 0xffffff) << 8) | 0xff)
+        return Gdk.Texture.new_for_pixbuf(pb)
+
+    def add_tile(self, texture, caption, choice):
+        vb = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
+        vb.add_css_class("tile")
+        pic = Gtk.Picture.new_for_paintable(texture)       # None: filled in later
+        pic.set_can_shrink(True)
+        pic.set_content_fit(Gtk.ContentFit.COVER)
+        pic.set_size_request(-1, 170)
+        pic.set_overflow(Gtk.Overflow.HIDDEN)
+        pic.add_css_class("thumb")
+        vb.append(pic)
+        lab = ui.label(caption, "caption", xalign=0.5, ellipsize=True)
+        lab.set_max_width_chars(14)
+        vb.append(lab)
+        child = Gtk.FlowBoxChild()
+        child.set_child(vb)
+        child.choice = choice
+        child.box = vb
+        self.flow.append(child)
+        return pic
+
+    def chosen(self):
+        """the tile choice in use for the target (Home or the lock screen)"""
+        if self.target == "lock":
+            lock = current_lock_wall(self.config)
+            if lock.lower() == "home":
+                return ("same", None)
+            if lock.lower() in [w[0] for w in HOME_WALLS]:
+                return ("home", lock.lower())
+            if lock.lower().startswith("0x"):
+                return ("color", lock)
+            return ("image", lock)
+        image, color = current_background(self.config)
+        home = current_home_wall(self.config)
+        if home != "image":
+            return ("home", home)
+        return ("image", image) if image else ("color", color)
+
+    def mark(self):
+        """light the tile in use; "Same as Home" only for the lock screen"""
+        kind, value = self.chosen()
+        self.same_tile.set_visible(self.target == "lock")
+        c = self.flow.get_first_child()
+        while c:
+            ck, cv = c.choice
+            on = ck == kind and (cv == value or (ck == "color" and cv and value and
+                                                 cv.lower() == value.lower()))
+            (c.box.add_css_class if on else c.box.remove_css_class)("selected")
+            c = c.get_next_sibling()
+
+    def on_target(self, choice, i):
+        self.target = ("home", "lock")[i]
+        self.mark()
+        self.header.set_subtitle("Tap a wallpaper for %s" %
+                                 ("Home" if self.target == "home" else "the lock screen"))
+
+    def on_pick(self, flow, child):
+        kind, value = child.choice
+        if self.target == "lock":
+            # one key: Home's, a wallpaper's name, an image, a colour
+            keys = {"lock-wallpaper": "home" if kind == "same" else value}
+        elif kind == "same":
+            return
+        elif kind == "home":
+            keys = {"home-wallpaper": value}
+        elif kind == "image":
+            try:
+                pb = GdkPixbuf.Pixbuf.get_file_info(value)
+                small = pb[1] <= 360 and pb[2] <= 360  # patterns: tile them
+            except Exception:
+                small = False
+            keys = {"background-image": value,
+                    "background-type": "tile" if small else "scale-crop",
+                    "background-color": None, "home-wallpaper": "image"}
+        else:
+            keys = {"background-image": None, "background-type": None,
+                    "background-color": value, "home-wallpaper": "image"}
+        try:
+            set_shell_keys(self.config, keys)
+        except OSError as e:
+            self.header.set_subtitle("Cannot save: %s" % e)
+            return
+        notify_shell()
+        self.mark()
+        self.header.set_subtitle("Lock screen wallpaper set" if self.target == "lock"
+                                 else "Wallpaper set")
+
+
+if __name__ == "__main__":
+    sys.exit(ui.run("org.titanpocket.display", WallpaperApp, lock="titan-wallpaper"))

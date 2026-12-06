@@ -1,0 +1,16 @@
+[package]
+name = "titan-nfc"
+version = "0.1.0"
+edition = "2021"
+description = "NFC for the Unihertz Titan Pocket (ST21NFC over /dev/st21nfc): NCI host, tag read/write, tag emulation"
+license = "GPL-2.0-or-later"
+
+[dependencies]
+crossterm = "0.28.1"
+
+[profile.release]
+opt-level = 3
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = true

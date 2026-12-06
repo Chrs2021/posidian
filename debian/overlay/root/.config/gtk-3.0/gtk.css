@@ -1,0 +1,22 @@
+/*
+ * Touch-sized window controls for GTK 3 apps. Under Weston every app draws
+ * its own title bar (client-side decorations); GTK's minimize / maximize /
+ * close buttons are 16 px icons with little padding, too small for a
+ * finger on this 3.1" screen. User CSS outranks the apps' own styles.
+ */
+headerbar, .titlebar {
+	min-height: 56px;
+	padding: 0 2px;
+}
+
+headerbar button.titlebutton, .titlebar button.titlebutton {
+	min-width: 60px;
+	min-height: 52px;
+	margin: 0 2px;
+	padding: 0;
+	border-radius: 10px;
+}
+
+headerbar button.titlebutton image, .titlebar button.titlebutton image {
+	-gtk-icon-transform: scale(1.75);
+}

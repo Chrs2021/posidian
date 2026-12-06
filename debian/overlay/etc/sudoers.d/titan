@@ -1,0 +1,23 @@
+# The session's user (the titan group; docs/desktop.md, "The session user") may run these as
+# root without a password: they start themselves through sudo when run from the session
+# (titan_session::elevate). Anything else through sudo asks for the user's password.
+#   titan-net            the radios and uplinks (Wi-Fi, airplane, cellular data, voice, the
+#                        radio on for an emergency call)
+#   titan-ims --emergency NUMBER   an emergency call's own IMS instance (the dialer and the lock
+#                        screen start it when the IMS service isn't up); a number, nothing else
+#   titan-usb-storage    the SD card's sharing over USB
+#   titan-airdrop        AirDrop (AWDL on the Wi-Fi chip, OpenDrop)
+#   modprobe fmradio_drv the FM radio's driver (Radio)
+#   wg show              the VPNs' state (VPN)
+#   systemctl enable|disable wg-quick@NAME.service   a VPN at boot (VPN)
+#   titan-setup-ssh status|add|off   the first-boot setup's SSH step: add and off work once, on
+#                        a fresh phone only (no root key, not migrated, not taken before)
+#   titan-vendor-files copy   the phone's own vendor files copied again from its vendor partition
+#                        (read-only), the first-boot setup's "Copy again"
+Defaults!/usr/local/bin/titan-airdrop env_keep += "TITAN_AIRDROP_MODEL"
+%titan ALL=(root) NOPASSWD: /usr/local/bin/titan-net, /usr/local/sbin/titan-usb-storage, \
+	/usr/local/bin/titan-airdrop, /usr/sbin/modprobe fmradio_drv, /usr/bin/wg show *, \
+	/usr/bin/systemctl ^(enable|disable|disable --now) wg-quick@[A-Za-z0-9_=+.-]+\.service$, \
+	/usr/local/sbin/titan-ims ^--emergency [0-9]{2,8}$, \
+	/usr/local/sbin/titan-setup-ssh ^(status|add|off)$, \
+	/usr/local/sbin/titan-vendor-files ^copy$

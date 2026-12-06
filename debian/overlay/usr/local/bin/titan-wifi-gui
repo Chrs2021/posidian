@@ -1,0 +1,613 @@
+#!/usr/bin/python3
+"""
+titan-wifi-gui: touch-friendly Wi-Fi setup for the Titan Pocket (GTK 4, titan_ui4).
+
+Talks to wpa_supplicant (wpa_supplicant@wlan0.service) over its control
+socket, the same protocol wpa_cli uses. Networks joined here are saved with
+SAVE_CONFIG to /etc/wpa_supplicant/wpa_supplicant-wlan0.conf, so they
+reconnect at boot; systemd-networkd does DHCP.
+
+WPA2 passphrases are stored only as the derived 256-bit PSK (what
+wpa_passphrase prints), never in plain text. WPA3-only (SAE) networks need
+the passphrase itself, so for those it is stored as sae_password.
+"""
+import hashlib
+import json
+import os
+import re
+import socket
+import sys
+
+import titan_mm as mm
+import titan_ui4 as ui
+import titan_water4 as water
+from gi.repository import GLib, Gtk
+
+IFACE = os.environ.get("TITAN_WIFI_IFACE", "wlan0")
+CTRL_DIR = "/run/wpa_supplicant"
+CONNECT_TIMEOUT_S = 30
+CONF = "/etc/wpa_supplicant/wpa_supplicant-%s.conf" % IFACE
+
+CSS = """
+.ssid { font-size: 24px; }
+.detail { font-size: 17px; color: rgba(255, 255, 255, 0.78); }
+.bars { font-size: 24px; font-family: monospace; }
+entry { min-height: 58px; font-size: 24px; }
+list row { min-height: 80px; padding: 0 16px; }
+.message { font-size: 21px; }
+.error { color: #FF6B7A; }
+.field { font-size: 19px; color: rgba(255, 255, 255, 0.78); }
+"""
+
+
+# ---------------------------------------------------------------- wpa_ctrl
+
+def net_wifi_on():
+    """Wi-Fi as titan-net has it: on, unless switched off or in airplane mode"""
+    try:
+        with open("/var/lib/titan-net/state.json") as f:
+            st = json.load(f)
+    except (OSError, ValueError):
+        return True
+    return st.get("wifi", True) and not st.get("airplane", False)
+
+
+class WpaError(Exception):
+    pass
+
+
+class WpaCtrl:
+    """One wpa_supplicant control connection (request/reply or events)."""
+
+    _count = 0
+
+    def __init__(self, iface):
+        WpaCtrl._count += 1
+        self.local = "/tmp/titan-wifi-gui-%d-%d" % (os.getpid(), WpaCtrl._count)
+        self.sock = socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM)
+        try:
+            os.unlink(self.local)
+        except FileNotFoundError:
+            pass
+        self.sock.bind(self.local)
+        os.chmod(self.local, 0o600)
+        try:
+            self.sock.connect(os.path.join(CTRL_DIR, iface))
+        except OSError as e:
+            self.close()
+            raise WpaError("wpa_supplicant is not running for %s (%s)" % (iface, e))
+
+    def request(self, cmd, timeout=5.0):
+        self.sock.settimeout(timeout)
+        self.sock.send(cmd.encode())
+        while True:
+            reply = self.sock.recv(16384).decode(errors="replace")
+            if not reply.startswith("<"):  # skip unsolicited events
+                return reply
+
+    def ok(self, cmd):
+        reply = self.request(cmd).strip()
+        if reply != "OK":
+            raise WpaError("%s: %s" % (cmd.split()[0], reply))
+
+    def close(self):
+        try:
+            self.sock.close()
+        finally:
+            try:
+                os.unlink(self.local)
+            except FileNotFoundError:
+                pass
+
+
+def unescape_ssid(s):
+    """wpa_supplicant prints SSIDs with printf-style escapes (\\xNN, \\\\, \\")."""
+    out = bytearray()
+    i = 0
+    while i < len(s):
+        c = s[i]
+        if c == "\\" and i + 1 < len(s):
+            n = s[i + 1]
+            if n == "x" and i + 3 < len(s):
+                out.append(int(s[i + 2:i + 4], 16))
+                i += 4
+                continue
+            out += {"n": b"\n", "r": b"\r", "t": b"\t", "e": b"\x1b"}.get(n, n.encode())
+            i += 2
+            continue
+        out += c.encode()
+        i += 1
+    return bytes(out)
+
+
+def ssid_text(raw):
+    return raw.decode("utf-8", errors="replace")
+
+
+def parse_kv(reply):
+    return dict(l.split("=", 1) for l in reply.splitlines() if "=" in l)
+
+
+def keep_private():
+    """The saved config holds network keys (wpa_supplicant@.service also
+    runs with UMask=0077; this covers other setups)."""
+    try:
+        os.chmod(CONF, 0o600)
+    except OSError:
+        pass
+
+
+def bars(dbm):
+    level = 4 if dbm >= -55 else 3 if dbm >= -66 else 2 if dbm >= -77 else 1 if dbm >= -88 else 0
+    return "▂▄▆█"[:level].ljust(4, "·")
+
+
+# ---------------------------------------------------------------- the app
+
+class WifiApp(ui.AppWindow):
+    def __init__(self, app):
+        self.scan_button = ui.GlassButton("Scan", icon=ui.ICONS["refresh"], height=46, size=17)
+        self.scan_button.connect("clicked", lambda b: self.start_scan())
+        # one header for the three pages; on the list the connection state
+        # is its subtitle
+        super().__init__(app, "Wi-Fi", " ", on_back=self.go_back, actions=[self.scan_button])
+        ui.add_css(self.get_display(), CSS)
+        self.connect("close-request", self.on_quit)
+
+        self.ctrl = None
+        self.events = None
+        self.pending = None          # (network id, raw ssid, timeout source) while joining
+        self.selected = None         # scan entry being joined
+        self.current = None          # raw ssid of the connected network
+        self.ticks = 0
+        self.status_text = ""
+
+        self.stack = Gtk.Stack(transition_type=Gtk.StackTransitionType.SLIDE_LEFT_RIGHT)
+        self.stack.set_vexpand(True)
+        self.stack.add_named(self.build_list_page(), "list")
+        self.stack.add_named(self.build_join_page(), "join")
+        self.stack.add_named(self.build_saved_page(), "saved")
+        self.body.append(self.stack)
+
+        self.event_watch = None
+        self.wifi_busy = False
+        self.wifi_on = net_wifi_on()
+        self.wifi_switch.set_active(self.wifi_on)
+        GLib.timeout_add_seconds(5, self.periodic)
+        if not self.wifi_on:
+            self.show_off()
+        elif self.connect_wpa():
+            self.refresh_status()
+            self.start_scan()
+
+    def connect_wpa(self):
+        try:
+            self.ctrl = WpaCtrl(IFACE)
+            self.events = WpaCtrl(IFACE)
+            self.events.ok("ATTACH")
+            self.event_watch = GLib.io_add_watch(self.events.sock.fileno(), GLib.IO_IN, self.on_event)
+        except (WpaError, OSError) as e:
+            self.ctrl = self.events = None
+            self.flash_status(str(e))
+            return False
+        return True
+
+    def disconnect_wpa(self):
+        if self.event_watch:
+            GLib.source_remove(self.event_watch)
+            self.event_watch = None
+        for c in (self.ctrl, self.events):
+            if c:
+                c.close()
+        self.ctrl = self.events = None
+
+    def show_off(self):
+        self.disconnect_wpa()
+        self.scan_button.set_sensitive(False)
+        while (row := self.listbox.get_first_child()):
+            self.listbox.remove(row)
+        self.flash_status("Wi-Fi is off")
+
+    def set_wifi(self, on):
+        """titan-net keeps this across boots, and airplane mode holds it off"""
+        self.wifi_on = on
+        self.wifi_busy = True
+        mm.run_async(["titan-net", "wifi", "on" if on else "off"],
+                     lambda rc, out: self.wifi_changed(on, rc, out))
+        if on:
+            self.flash_status("Turning Wi-Fi on…")
+        else:
+            self.show_off()
+
+    def wifi_changed(self, on, rc=0, out=""):
+        self.wifi_busy = False
+        if rc:
+            self.flash_status("titan-net: %s" % (out or "failed"))
+        elif on and net_wifi_on():
+            self.scan_button.set_sensitive(True)
+        elif on:
+            self.wifi_switch.set_active(False)
+            self.wifi_on = False
+            self.flash_status("Airplane mode is on")
+
+    # ---- pages
+
+    def show_page(self, name, title=None, subtitle=None):
+        self.stack.set_visible_child_name(name)
+        self.scan_button.set_visible(name == "list")
+        if name == "list":
+            self.header.set_title("Wi-Fi")
+            self.header.set_subtitle(self.status_text)
+        else:
+            self.header.set_title(title or "")
+            self.header.set_subtitle(subtitle)
+
+    def build_list_page(self):
+        page = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
+        page.set_margin_bottom(16)
+        p = water.panel((4, 8, 4, 8), spacing=0)
+        self.wifi_switch = water.WaterCheck("Wi-Fi", "off stays off across restarts")
+        self.wifi_switch.connect("toggled", lambda w, on: self.set_wifi(on))
+        p.inner.append(self.wifi_switch)
+        page.append(p)
+        p = water.panel((4, 0, 4, 0))
+        self.listbox = Gtk.ListBox(selection_mode=Gtk.SelectionMode.NONE)
+        self.listbox.set_activate_on_single_click(True)
+        self.listbox.connect("row-activated", self.on_row)
+        p.inner.append(self.listbox)
+        page.append(p)
+        return ui.scroll(page)
+
+    def build_join_page(self):
+        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=12)
+        box.set_margin_bottom(16)
+        p = water.panel((14, 18, 10, 18), spacing=10)
+        self.join_hint = ui.label("Passphrase", "field")
+        p.inner.append(self.join_hint)
+        self.entry = Gtk.Entry(visibility=False, activates_default=True)
+        self.entry.set_input_purpose(Gtk.InputPurpose.PASSWORD)
+        self.entry.connect("activate", lambda e: self.do_join())
+        p.inner.append(self.entry)
+        self.show_pw = water.WaterCheck("Show passphrase")
+        self.show_pw.connect("toggled", lambda c, on: self.entry.set_visibility(on))
+        p.inner.append(self.show_pw)
+        box.append(p)
+        self.join_msg = ui.label("", "message", wrap=True)
+        box.append(self.join_msg)
+        spacer = Gtk.Box()
+        spacer.set_vexpand(True)
+        box.append(spacer)
+        buttons = Gtk.Box(spacing=14, homogeneous=True)
+        cancel = ui.GlassButton("Cancel", height=62, size=20)
+        cancel.connect("clicked", lambda b: self.cancel_join())
+        self.join_button = ui.GlassButton("Connect", icon=ui.ICONS["wifi"], height=62, size=20,
+                                          kind="suggested")
+        self.join_button.connect("clicked", lambda b: self.do_join())
+        buttons.append(cancel)
+        buttons.append(self.join_button)
+        box.append(buttons)
+        return box
+
+    def build_saved_page(self):
+        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=14)
+        p = water.panel((14, 18, 14, 18))
+        self.saved_msg = ui.label("", "message", wrap=True)
+        p.inner.append(self.saved_msg)
+        box.append(p)
+        self.saved_connect = ui.GlassButton("Connect", icon=ui.ICONS["wifi"], height=62, size=20,
+                                            kind="suggested")
+        self.saved_connect.connect("clicked", lambda b: self.connect_saved())
+        box.append(self.saved_connect)
+        forget = ui.GlassButton("Forget this network", icon=ui.ICONS["trash"], height=62,
+                                size=20, kind="destructive")
+        forget.connect("clicked", lambda b: self.forget_saved())
+        box.append(forget)
+        return box
+
+    def go_back(self):
+        """the header's back button and Esc: out of a page, or close"""
+        page = self.stack.get_visible_child_name()
+        if page == "join":
+            self.cancel_join()
+        elif page == "saved":
+            self.show_page("list")
+        else:
+            self.close()
+
+    # ---- wpa_supplicant state
+
+    def saved_networks(self):
+        """raw ssid -> (id, flags)"""
+        nets = {}
+        for line in self.ctrl.request("LIST_NETWORKS").splitlines()[1:]:
+            f = line.split("\t")
+            if len(f) >= 2:
+                nets[unescape_ssid(f[1])] = (f[0], f[3] if len(f) > 3 else "")
+        return nets
+
+    def scan_results(self):
+        best = {}
+        for line in self.ctrl.request("SCAN_RESULTS").splitlines()[1:]:
+            f = line.split("\t")
+            if len(f) < 5 or not f[4]:
+                continue  # hidden network
+            raw = unescape_ssid(f[4])
+            entry = {"ssid": raw, "freq": int(f[1]), "dbm": int(f[2]), "flags": f[3]}
+            if raw not in best or entry["dbm"] > best[raw]["dbm"]:
+                best[raw] = entry
+        return sorted(best.values(), key=lambda e: -e["dbm"])
+
+    def refresh_status(self):
+        try:
+            st = parse_kv(self.ctrl.request("STATUS"))
+        except (OSError, AttributeError):       # it stopped: periodic reconnects
+            self.disconnect_wpa()
+            return
+        state = st.get("wpa_state", "?")
+        if state == "COMPLETED":
+            text = "Connected to %s" % ssid_text(unescape_ssid(st.get("ssid", "")))
+            if st.get("ip_address"):
+                text += "  ·  %s" % st["ip_address"]
+            else:
+                text += "  ·  getting address…"
+        elif state in ("SCANNING", "ASSOCIATING", "ASSOCIATED", "4WAY_HANDSHAKE", "GROUP_HANDSHAKE"):
+            text = "Connecting…" if self.pending else "Searching…"
+        else:
+            text = "Not connected"
+        self.flash_status(text)
+        self.current = unescape_ssid(st["ssid"]) if state == "COMPLETED" and "ssid" in st else None
+
+    def start_scan(self):
+        if self.ctrl is None:
+            return
+        reply = self.ctrl.request("SCAN").strip()
+        if reply in ("OK", "FAIL-BUSY"):
+            self.scan_button.set_label("Scanning…")
+            self.scan_button.set_sensitive(False)
+            GLib.timeout_add_seconds(10, self.scan_done)  # fallback if no event
+        if not self.listbox.get_first_child():
+            self.fill_list()
+
+    def scan_done(self):
+        self.scan_button.set_label("Scan")
+        self.scan_button.set_sensitive(True)
+        self.fill_list()
+        return False
+
+    def periodic(self):
+        if self.wifi_busy:      # titan-net is still at it
+            return True
+        # follow titan-net (airplane mode, or Wi-Fi switched elsewhere)
+        on = net_wifi_on()
+        if on != self.wifi_on:
+            self.wifi_on = on
+            self.wifi_switch.set_active(on)
+            if not on:
+                self.show_off()
+        if not self.wifi_on:
+            return True
+        if self.ctrl is None:
+            if not self.connect_wpa():
+                return True
+            self.scan_button.set_sensitive(True)
+            self.start_scan()
+        # status every 5 s; the list is only rebuilt after a scan (every
+        # 30 s while it is shown), so it does not jump under a finger
+        self.refresh_status()
+        self.ticks += 1
+        if self.ticks % 6 == 0 and self.stack.get_visible_child_name() == "list" \
+                and not self.pending:
+            self.start_scan()
+        return True
+
+    # ---- list
+
+    def fill_list(self):
+        while self.listbox.get_first_child():
+            self.listbox.remove(self.listbox.get_first_child())
+        saved = self.saved_networks()
+        self.refresh_status()
+        results = self.scan_results()
+        seen = set()
+        for e in results:
+            seen.add(e["ssid"])
+            self.listbox.append(self.make_row(e, saved))
+        for raw, (nid, flags) in saved.items():
+            if raw not in seen:  # saved but not in range
+                self.listbox.append(self.make_row({"ssid": raw, "dbm": None, "freq": 0,
+                                                   "flags": ""}, saved))
+
+    def make_row(self, e, saved):
+        row = Gtk.ListBoxRow()
+        row.entry = e
+        hb = Gtk.Box(spacing=14)
+        hb.append(ui.label(bars(e["dbm"]) if e["dbm"] is not None else "    ", "bars"))
+        vb = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, valign=Gtk.Align.CENTER)
+        vb.set_hexpand(True)
+        vb.append(ui.label(ssid_text(e["ssid"]), "ssid", ellipsize=True))
+        details = []
+        if e["ssid"] == self.current:
+            details.append("Connected")
+        elif e["ssid"] in saved:
+            details.append("Saved")
+        if e["dbm"] is None:
+            details.append("not in range")
+        else:
+            details.append("5 GHz" if e["freq"] >= 4900 else "2.4 GHz")
+            details.append(self.security(e["flags"]))
+        vb.append(ui.label("  ·  ".join(details), "detail"))
+        hb.append(vb)
+        row.set_child(hb)
+        return row
+
+    @staticmethod
+    def security(flags):
+        if "SAE" in flags and "PSK" not in flags:
+            return "WPA3"
+        if "PSK" in flags:
+            return "WPA2" if "WPA2" in flags or "RSN" in flags else "WPA"
+        if "EAP" in flags:
+            return "Enterprise"
+        if "WEP" in flags:
+            return "WEP"
+        return "Open"
+
+    def on_row(self, listbox, row):
+        e = row.entry
+        saved = self.saved_networks()
+        if e["ssid"] in saved:
+            self.selected = e
+            self.saved_id = saved[e["ssid"]][0]
+            self.saved_msg.set_text("Connected." if e["ssid"] == self.current
+                                    else "Saved network; joins automatically when in range.")
+            self.saved_connect.set_visible(e["ssid"] != self.current and e["dbm"] is not None)
+            self.show_page("saved", ssid_text(e["ssid"]), "Saved network")
+            return
+        sec = self.security(e["flags"])
+        if sec in ("Enterprise", "WEP"):
+            self.flash_status("%s networks are not supported here" % sec)
+            return
+        self.selected = e
+        self.entry.set_text("")
+        self.show_pw.set_active(False)
+        self.set_join_message("")
+        open_net = sec == "Open"
+        self.join_hint.set_visible(not open_net)
+        self.entry.set_visible(not open_net)
+        self.show_pw.set_visible(not open_net)
+        self.join_button.set_sensitive(True)
+        self.show_page("join", ssid_text(e["ssid"]), "Join network")
+        if not open_net:
+            self.entry.grab_focus()
+
+    def flash_status(self, text):
+        self.status_text = text
+        if self.stack.get_visible_child_name() == "list":
+            self.header.set_subtitle(text)
+
+    def set_join_message(self, text, error=False):
+        self.join_msg.set_text(text)
+        (self.join_msg.add_css_class if error else self.join_msg.remove_css_class)("error")
+
+    # ---- joining
+
+    def do_join(self):
+        e = self.selected
+        sec = self.security(e["flags"])
+        pw = self.entry.get_text()
+        if sec != "Open" and not 8 <= len(pw.encode()) <= 63:
+            self.set_join_message("A passphrase has 8 to 63 characters.", error=True)
+            return
+        try:
+            nid = self.ctrl.request("ADD_NETWORK").strip()
+            if not nid.isdigit():
+                raise WpaError("ADD_NETWORK: " + nid)
+            self.ctrl.ok("SET_NETWORK %s ssid %s" % (nid, e["ssid"].hex()))
+            if sec == "Open":
+                self.ctrl.ok("SET_NETWORK %s key_mgmt NONE" % nid)
+            elif sec == "WPA3":
+                self.ctrl.ok("SET_NETWORK %s key_mgmt SAE" % nid)
+                self.ctrl.ok("SET_NETWORK %s ieee80211w 2" % nid)
+                self.ctrl.ok('SET_NETWORK %s sae_password "%s"' % (nid, pw.replace('"', '\\"')))
+            else:
+                psk = hashlib.pbkdf2_hmac("sha1", pw.encode(), e["ssid"], 4096, 32).hex()
+                self.ctrl.ok("SET_NETWORK %s psk %s" % (nid, psk))
+            self.ctrl.ok("SELECT_NETWORK %s" % nid)
+        except (WpaError, OSError) as err:
+            self.set_join_message(str(err), error=True)
+            return
+        self.entry.set_text("")
+        self.join_button.set_sensitive(False)
+        self.set_join_message("Connecting…")
+        src = GLib.timeout_add_seconds(CONNECT_TIMEOUT_S, self.join_failed, "No connection after %d s." % CONNECT_TIMEOUT_S)
+        self.pending = (nid, e["ssid"], src)
+
+    def finish_join(self, ok, message):
+        nid, raw, src = self.pending
+        self.pending = None
+        GLib.source_remove(src)
+        try:
+            if not ok:
+                self.ctrl.request("REMOVE_NETWORK %s" % nid)
+            # SELECT_NETWORK disabled the other saved networks; re-enable them
+            self.ctrl.request("ENABLE_NETWORK all")
+            self.ctrl.request("SAVE_CONFIG")
+            keep_private()
+        except OSError:
+            pass
+        if ok:
+            self.show_page("list")
+            self.fill_list()
+        else:
+            self.join_button.set_sensitive(True)
+            self.set_join_message(message, error=True)
+
+    def join_failed(self, message):
+        if self.pending:
+            self.finish_join(False, message)
+        return False
+
+    def cancel_join(self):
+        if self.pending:
+            self.finish_join(False, "")
+        self.show_page("list")
+
+    # ---- saved networks
+
+    def connect_saved(self):
+        try:
+            self.ctrl.ok("SELECT_NETWORK %s" % self.saved_id)
+            self.ctrl.request("ENABLE_NETWORK all")
+        except (WpaError, OSError) as err:
+            self.saved_msg.set_text(str(err))
+            return
+        self.show_page("list")
+
+    def forget_saved(self):
+        try:
+            self.ctrl.ok("REMOVE_NETWORK %s" % self.saved_id)
+            self.ctrl.ok("SAVE_CONFIG")
+            keep_private()
+        except (WpaError, OSError) as err:
+            self.saved_msg.set_text(str(err))
+            return
+        self.show_page("list")
+        self.fill_list()
+
+    # ---- events
+
+    def on_event(self, fd, cond):
+        try:
+            msg = self.events.sock.recv(4096).decode(errors="replace")
+        except OSError:
+            return True
+        msg = re.sub(r"^<\d+>", "", msg)
+        if msg.startswith("CTRL-EVENT-SCAN-RESULTS"):
+            self.scan_done()
+        elif msg.startswith("CTRL-EVENT-CONNECTED"):
+            if self.pending:
+                self.finish_join(True, "")
+            self.refresh_status()
+        elif msg.startswith("CTRL-EVENT-SSID-TEMP-DISABLED") and self.pending:
+            if "reason=WRONG_KEY" in msg:
+                self.finish_join(False, "Wrong passphrase.")
+            elif "reason=CONN_FAILED" in msg or "reason=AUTH_FAILED" in msg:
+                self.finish_join(False, "The network refused the connection.")
+        elif msg.startswith("CTRL-EVENT-DISCONNECTED"):
+            self.refresh_status()
+        return True
+
+    def on_quit(self, *args):
+        if self.pending:
+            self.finish_join(False, "")
+        for c in (self.events, self.ctrl):
+            if c:
+                c.close()
+        return False
+
+
+if __name__ == "__main__":
+    if os.geteuid() != 0 and not os.access(os.path.join(CTRL_DIR, IFACE), os.W_OK):
+        print("titan-wifi-gui: needs root or the netdev group", file=sys.stderr)
+    # one window at a time (the panel indicator may be tapped repeatedly)
+    sys.exit(ui.run("org.titanpocket.wifi", WifiApp, lock="titan-wifi-gui"))

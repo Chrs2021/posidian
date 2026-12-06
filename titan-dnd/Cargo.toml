@@ -1,0 +1,24 @@
+[package]
+name = "titan-dnd"
+version = "0.1.0"
+edition = "2024"
+description = "Do not disturb for the Titan Pocket: the shared state, its rules, and the titan-dnd command"
+license = "GPL-2.0-or-later"
+publish = false
+
+[lib]
+name = "titan_dnd"
+path = "src/lib.rs"
+
+[[bin]]
+name = "titan-dnd"
+path = "src/bin/titan-dnd.rs"
+
+[dependencies]
+
+[profile.release]
+opt-level = "s"
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = true

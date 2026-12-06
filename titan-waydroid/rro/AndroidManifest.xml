@@ -1,0 +1,9 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Android's radio switched on (titan-waydroid's ril.rs): Waydroid builds Android as a device
+     without one, and its telephony then never asks the radio HAL for anything. A static
+     overlay on the framework's resources, in the container's vendor partition (daemon.rs). -->
+<manifest xmlns:android="http://schemas.android.com/apk/res/android"
+    package="org.titanpocket.radio.overlay">
+    <overlay android:targetPackage="android" android:isStatic="true" android:priority="900" />
+    <application android:hasCode="false" />
+</manifest>

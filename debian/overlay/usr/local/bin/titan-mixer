@@ -1,0 +1,877 @@
+#!/usr/bin/python3
+"""
+titan-mixer: per-app volume mixer for the Titan Pocket (GTK 4, titan_ui4).
+
+One row per app that is playing sound (a PipeWire playback stream), with a
+volume slider and a mute button, plus an "All apps" row for the loudspeaker
+sink. Rows come and go live as apps start and stop sound.
+
+Talks to PipeWire through its PulseAudio interface with pactl: `pactl
+subscribe` for change events, `pactl -f json list` to read, `pactl set-*` to
+change. WirePlumber remembers each app's volume and mute by app name, so a
+setting sticks across restarts of the app.
+
+"All apps" is the speaker level: the amp's gain, shared with the volume keys
+(titan-powerkey) and the panel's volume indicator through
+/var/lib/titan-audio/volume, so all three always agree, and it also sets the
+FM radio's loudness. Muting sets it to 0 (the indicator shows a cross); unmute
+goes back to the level before. PipeWire's own sink volume stays at 100%.
+
+"Earpiece" is the level calls play at on the earpiece: the codec's handset
+gain (MT6358 "Handset Volume", -10..+8 dB in 1 dB steps). titan-ims keeps it
+in /var/lib/titan-ims/earpiece-db and sets it when a call starts; the slider
+sends it {"cmd": "volume", "db": n}, which keeps it and, in a call on the
+earpiece, sets the gain at once. The volume keys step it by 2 dB in a call,
+and the slider follows the file.
+
+"Output" picks where sound plays: the phone (its speaker, or the headphones
+while the jack is in use) or a connected Bluetooth audio device. The pick
+becomes PipeWire's default sink and the apps playing now move to it;
+WirePlumber remembers it, and falls back to the phone when the device goes.
+It shows only while there is more than one place to choose. A pick moves the
+apps that were following the old default; an app sent somewhere of its own
+stays there.
+
+Each app's row has a "›" button: the app's own page, with its volume and mute
+and "Play on", where that app alone plays (pactl move-sink-input; WirePlumber
+remembers it per app, its restore-target). The row says where the app plays
+while there's a choice.
+
+"Bluetooth" shows only while a Bluetooth audio device (headphones, a headset,
+a speaker) is connected: one row per device, its PipeWire sink's volume and
+mute (PipeWire passes the volume on to the device when it takes AVRCP absolute
+volume). BlueZ (bluetoothd, the system bus) says which devices are connected
+and are for audio; PipeWire's BlueZ plugin makes the sinks. A device with no
+sink yet still gets its row, with the slider off and the reason under it.
+"""
+import json
+import os
+import socket
+import subprocess
+import sys
+import threading
+import time
+
+import titan_ui4 as ui
+import titan_water4 as water
+from gi.repository import Gio, GLib, Gtk
+
+PACTL = "pactl"
+REFRESH_DELAY_MS = 120      # coalesce bursts of change events
+SET_DELAY_MS = 60           # coalesce slider drags into pactl calls
+USER_HOLD_S = 0.6           # don't move a slider the user just touched
+
+# the speaker level, shared with titan-powerkey and the panel indicator
+VOL_FILE = "/var/lib/titan-audio/volume"
+VOL_UNMUTE = "/var/lib/titan-audio/volume.unmute"   # level to restore on unmute
+VOL_OWNER = "/var/lib/titan-audio/volume.output"    # "speaker" / "headphones"
+VOL_CONTROL = "Speaker Amp Volume"
+VOL_MAX = 224               # same cap as titan-powerkey, shown as 100 %
+VOL_DEFAULT = 160
+# the amp's volume is 0.5 dB a step: the level goes on a dB curve
+# (titan-powerkey's amp_value; also titan-speakerd)
+AMP_RANGE_DB = 42.0
+AMP_STEP_DB = 0.5
+
+# the earpiece's level in calls, kept by titan-ims (docs/modem.md, "Call volume")
+IMS_CTL = "/run/titan-ims.sock"
+EAR_FILE = "/var/lib/titan-ims/earpiece-db"
+EAR_LO, EAR_HI, EAR_DEFAULT = -10, 8, -6    # dB, as titan-ims
+LIVE_DETAIL = "Calls · this call now at "
+
+# Bluetooth audio devices: BlueZ's objects, PipeWire's bluez5 sinks
+BLUEZ = "org.bluez"
+BT_DEVICE = "org.bluez.Device1"
+# services a device plays sound for: A2DP sink, headset (HSP), hands-free (HFP)
+BT_AUDIO_UUIDS = ("0000110b-", "00001108-", "0000111e-")
+# the phone's own output, before the limiter's direct sink (titan-speakerd, docs/audio.md)
+PHONE_SINKS = ("titan-speaker-limited", "titan-speaker")
+ROUTE_HOLD_S = 2.0          # a pick waits this long for PipeWire to agree
+# PipeWire's BlueZ plugin (libspa-0.2-bluetooth)
+SPA_BLUEZ = "/usr/lib/aarch64-linux-gnu/spa-0.2/bluez5/libspa-bluez5.so"
+
+CSS = """
+.detail { font-size: 15px; color: rgba(255, 255, 255, 0.78); }
+.empty { font-size: 19px; color: rgba(255, 255, 255, 0.78); }
+.paused { opacity: 0.55; }
+"""
+
+MUTED = "M4 9h4l5-4v14l-5-4H4zM16.5 9.5l5 5M21.5 9.5l-5 5"
+
+
+def pactl_json(what):
+    """pactl -f json list <what>, or None if the sound server is unreachable"""
+    try:
+        out = subprocess.run([PACTL, "-f", "json", "list", what],
+                             capture_output=True, text=True, timeout=3)
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    if out.returncode != 0:
+        return None
+    try:
+        return json.loads(out.stdout)
+    except ValueError:
+        return None
+
+
+def default_sink():
+    try:
+        out = subprocess.run([PACTL, "get-default-sink"], capture_output=True,
+                             text=True, timeout=3)
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    return out.stdout.strip() if out.returncode == 0 else None
+
+
+def percent(volume):
+    """loudest channel of a pactl volume object, in percent"""
+    vals = [ch.get("value", 0) for ch in (volume or {}).values()]
+    return round(max(vals) * 100 / 65536) if vals else 0
+
+
+def run_async(args):
+    try:
+        proc = subprocess.Popen(args, stdout=subprocess.DEVNULL,
+                                stderr=subprocess.DEVNULL)
+    except OSError:
+        return
+    GLib.child_watch_add(GLib.PRIORITY_DEFAULT, proc.pid, lambda *a: None)
+
+
+def headphones_active():
+    """titan-speakerd's level file belongs to the headphones"""
+    try:
+        return open(VOL_OWNER).read().strip() == "headphones"
+    except OSError:
+        return False
+
+
+def read_level(path=VOL_FILE, default=None):
+    try:
+        return max(0, min(VOL_MAX, int(open(path).read())))
+    except (OSError, ValueError):
+        return default
+
+
+def write_level(level, path=VOL_FILE):
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    tmp = path + ".tmp"
+    with open(tmp, "w") as f:
+        f.write("%d\n" % level)
+    os.replace(tmp, path)       # the panel indicator sees the rename
+
+
+def amp_value(level):
+    """the amp's volume for a speaker level (0 mutes)"""
+    if level <= 0:
+        return 0
+    return round(VOL_MAX - AMP_RANGE_DB * (1 - level / VOL_MAX) / AMP_STEP_DB)
+
+
+def set_speaker_level(level):
+    write_level(level)
+    run_async(["tinymix", "-D", "0", "set", VOL_CONTROL, str(amp_value(level))])
+
+
+def read_earpiece():
+    try:
+        return max(EAR_LO, min(EAR_HI, int(open(EAR_FILE).read())))
+    except (OSError, ValueError):
+        return EAR_DEFAULT
+
+
+def set_earpiece(db):
+    """titan-ims keeps the level and takes it at once in a call on the
+    earpiece; the reply says which, or None without the service"""
+    try:
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
+            s.settimeout(1.0)
+            s.connect(IMS_CTL)
+            s.sendall((json.dumps({"cmd": "volume", "db": db}) + "\n").encode())
+            buf = b""
+            while b"\n" not in buf:
+                chunk = s.recv(4096)
+                if not chunk:
+                    break
+                buf += chunk
+        for line in buf.decode(errors="replace").splitlines():
+            reply = json.loads(line)
+            if reply.get("ev") == "volume":
+                return reply
+    except (OSError, ValueError):
+        pass
+    return None
+
+
+def prop(props, key):
+    """a property, as a string; pactl's JSON gives "(null)" for a value it
+    can't encode (any non-ASCII, such as the apostrophe in "Name’s AirPods")"""
+    v = props.get(key)
+    return v if v and v != "(null)" else None
+
+
+def is_audio(uuids):
+    return any(u.lower().startswith(a) for u in uuids for a in BT_AUDIO_UUIDS)
+
+
+def bt_apply(dev, props):
+    """Device1's properties (a dict of unpacked values), new or changed ones"""
+    if "Address" in props:
+        dev["address"] = props["Address"]
+    if "Alias" in props:
+        dev["name"] = props["Alias"]
+    elif "Name" in props and not dev.get("name"):
+        dev["name"] = props["Name"]
+    if "Connected" in props:
+        dev["connected"] = props["Connected"]
+    if "UUIDs" in props:
+        dev["audio"] = is_audio(props["UUIDs"])
+    return dev
+
+
+def bt_sink_text(props):
+    """a Bluetooth sink's row: the device, what the sink is for and its codec"""
+    address = (prop(props, "api.bluez5.address") or prop(props, "device.string") or "").upper()
+    name = prop(props, "device.description") or prop(props, "node.description") or "Bluetooth"
+    profile = prop(props, "api.bluez5.profile") or ""
+    what = "music" if profile.startswith("a2dp") else \
+        "headset" if profile.startswith(("headset", "hfp", "hsp")) else ""
+    parts = ["Bluetooth", what, (prop(props, "api.bluez5.codec") or "").upper()]
+    return address, name, " · ".join(p for p in parts if p)
+
+
+def phone_sink(names):
+    """the phone's sink of these: the first of PHONE_SINKS there is"""
+    return next((p for p in PHONE_SINKS if p in names), None)
+
+
+def output_index(outputs, default):
+    """which output a default sink is: the phone's sinks are all the phone"""
+    for i, o in enumerate(outputs):
+        if o[0] == default or (default in PHONE_SINKS and o[0] in PHONE_SINKS):
+            return i
+    return 0
+
+
+def row_detail(detail, outs, sink):
+    """an app's row: what it plays, and where while there's a choice"""
+    if len(outs) < 2 or not sink:
+        return detail
+    on = outs[output_index(outs, sink)][1]
+    return "%s · on %s" % (detail, on) if detail else "on " + on
+
+
+def app_note(app, outputs):
+    """the line under an app's Play on"""
+    if outputs < 2:
+        return "Connect Bluetooth headphones or a speaker to play it there."
+    return "Only %s moves; the phone remembers it for %s." % (app, app)
+
+
+def bt_no_sink_detail(plugin):
+    """why a connected audio device has no sink"""
+    return "Bluetooth · no sound to it yet" if plugin else \
+        "Bluetooth · no audio: PipeWire's Bluetooth support isn't installed"
+
+
+def redraw_moved(widget):
+    """redraw widget and everything in it on the next frame, after its layout:
+    a glass bead or vial bakes the wallpaper's offset under it into its
+    drawing, and GTK keeps a widget's drawing when it only moves (rows coming
+    and going above it)"""
+    def all_(w):
+        w.queue_draw()
+        c = w.get_first_child()
+        while c is not None:
+            all_(c)
+            c = c.get_next_sibling()
+
+    def tick(w, clock):
+        all_(w)
+        return False
+    widget.add_tick_callback(tick)
+
+
+def app_icon(display, props):
+    theme = Gtk.IconTheme.get_for_display(display)
+    names = [prop(props, "application.icon_name"),
+             prop(props, "application.process.binary"),
+             (prop(props, "application.name") or "").lower()]
+    for name in names:
+        if name and theme.has_icon(name):
+            return name
+    return "audio-x-generic"
+
+
+class VolumeRow(Gtk.Box):
+    """the app's icon, a water slider with its name and level (what's
+    playing under it), and a mute button"""
+
+    def __init__(self, on_volume, on_mute, icon=None, on_open=None):
+        super().__init__(spacing=12)
+        self.on_volume = on_volume
+        self.on_mute = on_mute
+        self.last_user = 0.0
+        self.shown = False          # the first level jumps there, later ones glide
+
+        self.icon = Gtk.Image()
+        self.icon.set_pixel_size(40)
+        self.icon.set_valign(Gtk.Align.CENTER)
+        self.icon.set_visible(icon is None)
+        self.append(self.icon)
+        col = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
+        col.set_hexpand(True)
+        self.slider = water.WaterSlider("", 0)
+        self.slider.connect("value-changed", self.slider_changed)
+        col.append(self.slider)
+        self.detail = ui.label("", "detail", ellipsize=True)
+        col.append(self.detail)
+        self.append(col)
+        self.mute = ui.GlassButton(icon=ui.ICONS["sound"], height=52)
+        self.mute.set_valign(Gtk.Align.CENTER)
+        self.mute.connect("clicked", lambda b: self.on_mute())
+        self.append(self.mute)
+        if on_open:
+            # an app's own page
+            opener = ui.GlassButton(icon=ui.ICONS["forward"], height=52)
+            opener.set_valign(Gtk.Align.CENTER)
+            opener.connect("clicked", lambda b: on_open())
+            self.append(opener)
+
+    def update(self, name, detail, icon, volume, muted, paused=False):
+        self.slider.set_label(name)
+        self.detail.set_text(detail)
+        self.detail.set_visible(bool(detail))
+        if icon:
+            self.icon.set_from_icon_name(icon)
+        if time.monotonic() - self.last_user > USER_HOLD_S and not self.slider.held():
+            self.slider.set_value(min(volume, 100), notify=False, glide=self.shown)
+            self.shown = True
+        self.mute.set_icon(MUTED if muted else ui.ICONS["sound"])
+        self.mute.set_kind("destructive" if muted else "")
+        (self.add_css_class if paused else self.remove_css_class)("paused")
+
+    def slider_changed(self, slider, value):
+        self.last_user = time.monotonic()
+        self.on_volume(int(value))
+
+
+class EarpieceRow(Gtk.Box):
+    """the earpiece's level in calls: a water slider in dB, and what it does
+    under it"""
+
+    def __init__(self, on_level):
+        super().__init__(orientation=Gtk.Orientation.VERTICAL)
+        self.on_level = on_level
+        self.last_user = 0.0
+        self.slider = water.WaterSlider("Earpiece", read_earpiece(), lo=EAR_LO, hi=EAR_HI,
+                                        step=1, fmt=lambda v: "%+d dB" % v)
+        self.slider.connect("value-changed", self.slider_changed)
+        self.append(self.slider)
+        self.detail = ui.label("Calls · volume keys in a call", "detail", ellipsize=True)
+        self.append(self.detail)
+
+    def update(self, db):
+        if time.monotonic() - self.last_user > USER_HOLD_S and not self.slider.held():
+            self.slider.set_value(db, notify=False)
+        # the volume keys in a call: the line under it follows
+        if self.detail.get_text().startswith(LIVE_DETAIL):
+            self.detail.set_text(LIVE_DETAIL + "%+d dB" % db)
+
+    def slider_changed(self, slider, value):
+        self.last_user = time.monotonic()
+        self.on_level(int(round(value)))
+
+
+class MixerApp(ui.AppWindow):
+    def __init__(self, app):
+        # the sound server's state is the header's subtitle
+        super().__init__(app, "Sound", "")
+        ui.add_css(self.get_display(), CSS)
+        self.connect("close-request", self.on_quit)
+
+        self.rows = {}              # sink-input index -> (ListBoxRow, VolumeRow)
+        self.pending = {}           # what -> pactl args, flushed by a timer
+        self.set_timer = 0
+        self.refresh_timer = 0
+        self.subscriber = None
+        self.bt_rows = {}           # device address -> (ListBoxRow, VolumeRow, [sink name])
+        self.bt_devices = {}        # BlueZ object path -> device
+        self.bt_sinks = []
+        self.bt_bus = None
+        self.output_radio = None    # (WaterRadio, what it was built from)
+        self.outputs = []           # (sink, name, note), as the radio
+        self.phone = None
+        self.default = None
+        self.picked = 0.0
+        self.streams = {}           # sink-input index -> what refresh() found
+        self.app_idx = None         # the app whose page is open
+        self.app_radio = None
+        self.app_picked = 0.0
+
+        main = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
+        p = water.panel((4, 18, 8, 18))
+        self.master = VolumeRow(self.set_master_volume, self.toggle_master_mute, icon=False)
+        p.inner.append(self.master)
+        main.append(p)
+
+        self.page = page = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
+        page.set_margin_bottom(18)
+        # where sound plays, while there's a choice
+        self.output_section = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
+        self.output_section.append(ui.section("Output"))
+        p = water.panel((12, 18, 10, 18))
+        self.output_inner = p.inner
+        self.output_section.append(p)
+        self.output_section.set_visible(False)
+        page.append(self.output_section)
+        # only while a Bluetooth audio device is connected
+        self.bt_section = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
+        self.bt_section.append(ui.section("Bluetooth"))
+        p = water.panel((4, 18, 4, 18))
+        self.bt_list = Gtk.ListBox()
+        self.bt_list.set_selection_mode(Gtk.SelectionMode.NONE)
+        p.inner.append(self.bt_list)
+        self.bt_section.append(p)
+        self.bt_section.set_visible(False)
+        page.append(self.bt_section)
+        page.append(ui.section("Calls"))
+        p = water.panel((4, 18, 8, 18))
+        self.earpiece = EarpieceRow(self.set_earpiece_level)
+        p.inner.append(self.earpiece)
+        page.append(p)
+        page.append(ui.section("Apps"))
+        p = water.panel((4, 18, 4, 18))
+        self.list = Gtk.ListBox()
+        self.list.set_selection_mode(Gtk.SelectionMode.NONE)
+        p.inner.append(self.list)
+        self.empty = ui.label("No apps are playing sound", "empty")
+        self.empty.set_margin_top(14)
+        self.empty.set_margin_bottom(14)
+        p.inner.append(self.empty)
+        page.append(p)
+        main.append(ui.scroll(page))
+
+        # an app's own page: its volume and mute, and where it plays
+        app_page = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
+        app_page.set_margin_bottom(18)
+        p = water.panel((4, 18, 8, 18))
+        self.app_row = VolumeRow(
+            lambda v: self.app_idx is not None and self.set_app_volume(self.app_idx, v),
+            lambda: self.app_idx is not None and self.toggle_app_mute(self.app_idx))
+        p.inner.append(self.app_row)
+        app_page.append(p)
+        app_page.append(ui.section("Output"))
+        p = water.panel((12, 18, 10, 18))
+        self.app_out_inner = p.inner
+        self.app_note = ui.label("", "detail")
+        self.app_note.set_wrap(True)
+        self.app_note.set_margin_top(6)
+        p.inner.append(self.app_note)
+        app_page.append(p)
+
+        self.stack = Gtk.Stack()
+        self.stack.set_transition_type(Gtk.StackTransitionType.SLIDE_LEFT_RIGHT)
+        self.stack.set_vexpand(True)
+        self.stack.add_named(main, "main")
+        self.stack.add_named(ui.scroll(app_page), "app")
+        self.body.append(self.stack)
+        self.header.on_back = self.back
+
+        # volume keys (titan-powerkey) change the level file
+        self.vol_monitor = Gio.File.new_for_path(VOL_FILE).monitor_file(
+            Gio.FileMonitorFlags.WATCH_MOVES, None)
+        self.vol_monitor.connect("changed", lambda *a: self.update_master())
+        self.update_master()
+        # titan-ims rewrites the earpiece's level (volume keys in a call)
+        self.ear_monitor = Gio.File.new_for_path(EAR_FILE).monitor_file(
+            Gio.FileMonitorFlags.WATCH_MOVES, None)
+        self.ear_monitor.connect("changed", lambda *a: self.earpiece.update(read_earpiece()))
+
+        self.start_subscriber()
+        self.refresh()
+        Gio.bus_get(Gio.BusType.SYSTEM, None, self.on_bus)
+
+    # ---- reading ----
+
+    def update_master(self):
+        level = read_level(default=VOL_DEFAULT)
+        self.master.update("All apps", "Speaker · volume keys", None,
+                           round(level * 100 / VOL_MAX), level == 0)
+
+    def refresh(self):
+        self.refresh_timer = 0
+        sinks = pactl_json("sinks")
+        inputs = pactl_json("sink-inputs")
+        if sinks is None or inputs is None:
+            self.header.set_subtitle("sound server not running")
+            return False
+        self.header.set_subtitle("")
+
+        # the speaker level is the master; keep PipeWire's sink at 100 %,
+        # except with headphones in: titan-speakerd then uses the sink volume
+        # for the headphones' fine steps (docs/audio.md, "Headphones")
+        def bluetooth(s):
+            return s.get("properties", {}).get("device.api") == "bluez5"
+        name = default_sink()
+        sink = next((s for s in sinks if s["name"] == name), None)
+        self.phone = phone_sink([s["name"] for s in sinks])
+        self.default = name
+        if sink and not bluetooth(sink) and not headphones_active() and \
+                (percent(sink.get("volume")) != 100 or sink.get("mute")):
+            run_async([PACTL, "set-sink-volume", sink["name"], "100%"])
+            run_async([PACTL, "set-sink-mute", sink["name"], "0"])
+
+        self.bt_sinks = []
+        for s in filter(bluetooth, sinks):
+            address, bname, detail = bt_sink_text(s.get("properties", {}))
+            self.bt_sinks.append(dict(address=address, name=bname, detail=detail, sink=s["name"],
+                                      volume=percent(s.get("volume")), muted=s.get("mute", False)))
+        self.update_bluetooth()
+
+        sink_names = {s["index"]: s["name"] for s in sinks}
+        outs = self.outputs
+        streams = {}
+        seen = set()
+        added = False
+        for si in inputs:
+            idx = si["index"]
+            props = si.get("properties", {})
+            if props.get("node.passive") == "true":
+                continue        # PipeWire plumbing (the limiter's output), not an app
+            seen.add(idx)
+            if idx not in self.rows:
+                vrow = VolumeRow(lambda v, i=idx: self.set_app_volume(i, v),
+                                 lambda i=idx: self.toggle_app_mute(i),
+                                 on_open=lambda i=idx: self.open_app(i))
+                lrow = Gtk.ListBoxRow()
+                lrow.set_activatable(False)
+                lrow.set_child(vrow)
+                self.list.append(lrow)
+                self.rows[idx] = (lrow, vrow)
+                added = True
+            name = prop(props, "application.name") or prop(props, "node.name") or "Unknown"
+            media = prop(props, "media.name") or ""
+            detail = "" if media in ("", "Playback", "playback", name) else media
+            if si.get("corked"):
+                detail = (detail + " · " if detail else "") + "paused"
+            st = dict(name=name, detail=detail, icon=app_icon(self.get_display(), props),
+                      volume=percent(si.get("volume")), muted=si.get("mute", False),
+                      corked=si.get("corked", False), sink=sink_names.get(si.get("sink"), ""))
+            self.rows[idx][1].update(name, row_detail(detail, outs, st["sink"]), st["icon"],
+                                     st["volume"], st["muted"], paused=st["corked"])
+            streams[idx] = st
+        self.streams = streams
+        gone = [i for i in self.rows if i not in seen]
+        if added or gone:
+            redraw_moved(self.page)     # the rows under them move
+        for idx in gone:
+            self.list.remove(self.rows.pop(idx)[0])
+        self.empty.set_visible(not self.rows)
+        self.update_app()
+        return False
+
+    # ---- an app's own page ----
+
+    def open_app(self, idx):
+        self.app_idx = idx
+        self.app_picked = 0.0
+        if self.app_radio:
+            self.app_out_inner.remove(self.app_radio[0])
+            self.app_radio = None
+        self.app_row.shown = False      # its level jumps there
+        self.update_app()
+        self.stack.set_visible_child_name("app")
+
+    def back(self):
+        if self.app_idx is not None:
+            self.show_main()
+        else:
+            self.close()
+
+    def show_main(self):
+        self.app_idx = None
+        self.stack.set_visible_child_name("main")
+        self.header.set_title("Sound")
+
+    def update_app(self):
+        """the open app's page from what refresh() found; the app gone (it
+        stopped), back to the list"""
+        if self.app_idx is None:
+            return
+        st = self.streams.get(self.app_idx)
+        if st is None:
+            self.show_main()
+            return
+        self.header.set_title(st["name"])
+        self.app_row.update("Volume", st["detail"], st["icon"], st["volume"], st["muted"],
+                            paused=st["corked"])
+        outs = self.outputs
+        self.app_note.set_text(app_note(st["name"], len(outs)))
+        sel = output_index(outs, st["sink"])
+        picking = time.monotonic() - self.app_picked < ROUTE_HOLD_S
+        rebuild = self.app_radio is None or self.app_radio[1] != outs or \
+            (not picking and self.app_radio[0].selected != sel)
+        if not rebuild or not outs:
+            return
+        if self.app_radio:
+            self.app_out_inner.remove(self.app_radio[0])
+        radio = water.WaterRadio("Play on", [(o[1], o[2]) for o in outs], sel)
+        radio.set_hexpand(True)
+        radio.connect("changed", lambda r, i: self.route_app(i))
+        self.app_out_inner.prepend(radio)
+        self.app_radio = (radio, outs)
+        redraw_moved(self.app_out_inner)
+
+    def route_app(self, i):
+        """the open app alone to output i (WirePlumber remembers it for the app)"""
+        if self.app_idx is None or i >= len(self.outputs):
+            return
+        self.app_picked = time.monotonic()
+        run_async([PACTL, "move-sink-input", str(self.app_idx), self.outputs[i][0]])
+
+    def schedule_refresh(self):
+        if not self.refresh_timer:
+            self.refresh_timer = GLib.timeout_add(REFRESH_DELAY_MS, self.refresh)
+
+    def start_subscriber(self):
+        try:
+            self.subscriber = subprocess.Popen([PACTL, "subscribe"], stdout=subprocess.PIPE,
+                                               stderr=subprocess.DEVNULL, text=True, bufsize=1)
+        except OSError:
+            self.subscriber = None
+            GLib.timeout_add_seconds(2, self.retry_subscriber)
+            return
+        GLib.io_add_watch(self.subscriber.stdout, GLib.IO_IN | GLib.IO_HUP, self.on_event)
+
+    def retry_subscriber(self):
+        self.start_subscriber()
+        self.refresh()
+        return False
+
+    def on_event(self, source, condition):
+        line = source.readline() if condition & GLib.IO_IN else ""
+        if not line:
+            # sound server restarted or went away: reconnect
+            if self.subscriber:
+                self.subscriber.wait()
+                self.subscriber = None
+                self.header.set_subtitle("reconnecting…")
+                GLib.timeout_add_seconds(2, self.retry_subscriber)
+            return False
+        # "Event 'change' on sink-input #49", "... on sink #30", "... on server"
+        if " sink" in line or "server" in line:
+            self.schedule_refresh()
+        return True
+
+    # ---- Bluetooth ----
+
+    def on_bus(self, source, result):
+        """follow bluetoothd's devices; no bus, no BlueZ: the sinks alone"""
+        try:
+            bus = Gio.bus_get_finish(result)
+        except GLib.Error:
+            return
+        objs = "org.freedesktop.DBus.ObjectManager"
+        bus.signal_subscribe(BLUEZ, objs, "InterfacesAdded", "/", None, 0, self.on_bt_added)
+        bus.signal_subscribe(BLUEZ, objs, "InterfacesRemoved", "/", None, 0, self.on_bt_removed)
+        bus.signal_subscribe(BLUEZ, "org.freedesktop.DBus.Properties", "PropertiesChanged",
+                             None, BT_DEVICE, 0, self.on_bt_changed)
+        # bluetoothd (re)starting: load everything again; stopping: nothing is connected
+        bus.signal_subscribe("org.freedesktop.DBus", "org.freedesktop.DBus", "NameOwnerChanged",
+                             None, BLUEZ, 0, self.on_bt_owner)
+        self.bt_bus = bus
+        self.load_bluez()
+
+    def load_bluez(self):
+        def done(bus, result):
+            try:
+                objs = bus.call_finish(result).unpack()[0]
+            except GLib.Error:
+                return
+            for path, ifaces in objs.items():
+                if BT_DEVICE in ifaces:
+                    bt_apply(self.bt_devices.setdefault(path, {}), ifaces[BT_DEVICE])
+            self.update_bluetooth()
+        self.bt_bus.call(BLUEZ, "/", "org.freedesktop.DBus.ObjectManager", "GetManagedObjects",
+                         None, None, Gio.DBusCallFlags.NONE, 10000, None, done)
+
+    def on_bt_added(self, bus, sender, path, iface, signal, params):
+        obj, ifaces = params.unpack()
+        if BT_DEVICE in ifaces:
+            bt_apply(self.bt_devices.setdefault(obj, {}), ifaces[BT_DEVICE])
+            self.update_bluetooth()
+
+    def on_bt_removed(self, bus, sender, path, iface, signal, params):
+        obj, gone = params.unpack()
+        if BT_DEVICE in gone:
+            self.bt_devices.pop(obj, None)
+            self.update_bluetooth()
+
+    def on_bt_changed(self, bus, sender, path, iface, signal, params):
+        which, props, _ = params.unpack()
+        if which == BT_DEVICE and path in self.bt_devices:
+            bt_apply(self.bt_devices[path], props)
+            self.update_bluetooth()
+
+    def on_bt_owner(self, bus, sender, path, iface, signal, params):
+        self.bt_devices.clear()
+        if params.unpack()[2]:
+            self.load_bluez()
+        self.update_bluetooth()
+
+    def update_bluetooth(self):
+        """a row per Bluetooth sink, and per connected audio device without one;
+        the section only with rows"""
+        want = {}
+        plugin = os.path.exists(SPA_BLUEZ)
+        for d in self.bt_devices.values():
+            if d.get("connected") and d.get("audio") and d.get("address"):
+                want[d["address"].upper()] = (d.get("name") or d["address"], bt_no_sink_detail(plugin), None)
+        for s in self.bt_sinks:
+            key = s["address"] or s["sink"]
+            # BlueZ's name (the alias the user gave it) over PipeWire's
+            name = want[key][0] if key in want else s["name"]
+            want[key] = (name, s["detail"], s)
+
+        gone = [k for k in self.bt_rows if k not in want]
+        if gone or any(k not in self.bt_rows for k in want):
+            redraw_moved(self.page)     # the rows under them move
+        for key in gone:
+            self.bt_list.remove(self.bt_rows.pop(key)[0])
+        for key in sorted(want):
+            name, detail, s = want[key]
+            if key not in self.bt_rows:
+                target = [None]
+                vrow = VolumeRow(lambda v, k=key, t=target: self.set_bt_volume(k, t[0], v),
+                                 lambda t=target: t[0] and run_async([PACTL, "set-sink-mute", t[0], "toggle"]))
+                vrow.icon.set_from_icon_name("audio-headphones")
+                lrow = Gtk.ListBoxRow()
+                lrow.set_activatable(False)
+                lrow.set_child(vrow)
+                # in address order
+                self.bt_list.insert(lrow, sum(1 for k in self.bt_rows if k < key))
+                self.bt_rows[key] = (lrow, vrow, target)
+            _, vrow, target = self.bt_rows[key]
+            target[0] = s["sink"] if s else None
+            vrow.update(name, detail, None, s["volume"] if s else 0, s["muted"] if s else False,
+                        paused=s is None)
+            vrow.slider.set_sensitive(s is not None)
+            vrow.mute.set_sensitive(s is not None)
+        self.bt_section.set_visible(bool(want))
+        self.update_outputs()
+
+    def update_outputs(self):
+        """the Output radio: the phone and each Bluetooth sink, the default
+        chosen; built again when they change, or when the default moves by
+        itself (not while a pick is under way)"""
+        outs = []
+        if self.phone:
+            outs.append((self.phone,) + (("Headphones", "Wired, on the phone") if headphones_active()
+                                         else ("Phone speaker", "The loudspeaker")))
+        for s in self.bt_sinks:
+            # BlueZ's name (the alias the user gave it) over PipeWire's
+            name = next((d["name"] for d in self.bt_devices.values()
+                         if s["address"] and d.get("address", "").upper() == s["address"] and d.get("name")),
+                        s["name"])
+            outs.append((s["sink"], name, s["detail"]))
+        show = len(outs) > 1
+        if show != self.output_section.get_visible():
+            redraw_moved(self.page)
+        self.output_section.set_visible(show)
+        sel = output_index(outs, self.default)
+        picking = time.monotonic() - self.picked < ROUTE_HOLD_S
+        rebuild = self.output_radio is None or self.output_radio[1] != outs or \
+            (not picking and self.output_radio[0].selected != sel)
+        self.outputs = outs
+        if not show or not rebuild:
+            return
+        if self.output_radio:
+            self.output_inner.remove(self.output_radio[0])
+            redraw_moved(self.page)     # the radio's height follows its rows
+        radio = water.WaterRadio("Play sound on", [(o[1], o[2]) for o in outs], sel)
+        radio.set_hexpand(True)
+        radio.connect("changed", lambda r, i: self.route_to(i))
+        self.output_inner.append(radio)
+        self.output_radio = (radio, outs)
+
+    def route_to(self, i):
+        """play on output i: PipeWire's default sink, and the apps following
+        the default moved there"""
+        outs = self.outputs
+        if i >= len(outs):
+            return
+        sink = outs[i][0]
+        self.picked = time.monotonic()
+        # the apps on the old default follow it; one sent elsewhere stays
+        was = output_index(outs, self.default)
+        cmds = [[PACTL, "set-default-sink", sink]] + \
+            [[PACTL, "move-sink-input", str(idx), sink] for idx, st in self.streams.items()
+             if output_index(outs, st["sink"]) == was]
+
+        def run():
+            # in order, off the main thread; the change events refresh the window
+            for c in cmds:
+                subprocess.run(c, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                               stderr=subprocess.DEVNULL)
+        threading.Thread(target=run, daemon=True).start()
+
+    # ---- changing ----
+
+    def queue(self, key, args):
+        self.pending[key] = args
+        if not self.set_timer:
+            self.set_timer = GLib.timeout_add(SET_DELAY_MS, self.flush)
+
+    def flush(self):
+        self.set_timer = 0
+        for action in self.pending.values():
+            if callable(action):
+                action()
+            else:
+                run_async([PACTL] + action)
+        self.pending.clear()
+        return False
+
+    def set_app_volume(self, idx, value):
+        self.queue(("vol", idx), ["set-sink-input-volume", str(idx), f"{value}%"])
+
+    def set_bt_volume(self, key, sink, value):
+        if sink:
+            self.queue(("bt", key), ["set-sink-volume", sink, f"{value}%"])
+
+    def toggle_app_mute(self, idx):
+        run_async([PACTL, "set-sink-input-mute", str(idx), "toggle"])
+
+    def set_master_volume(self, value):
+        level = round(value * VOL_MAX / 100)
+        self.queue(("vol", "master"), lambda: set_speaker_level(level))
+
+    def set_earpiece_level(self, db):
+        def send():
+            reply = set_earpiece(db)
+            if reply is None:
+                text = "Calls · phone service not running, not kept"
+            elif reply.get("live"):
+                text = LIVE_DETAIL + "%+d dB" % reply.get("db", db)
+            else:
+                text = "Calls · volume keys in a call"
+            self.earpiece.detail.set_text(text)
+        self.queue(("vol", "earpiece"), send)
+
+    def toggle_master_mute(self):
+        level = read_level(default=VOL_DEFAULT)
+        if level > 0:
+            write_level(level, VOL_UNMUTE)
+            set_speaker_level(0)
+        else:
+            set_speaker_level(read_level(VOL_UNMUTE, VOL_DEFAULT) or VOL_DEFAULT)
+
+    def on_quit(self, *a):
+        if self.subscriber:
+            self.subscriber.terminate()
+        return False
+
+
+if __name__ == "__main__":
+    sys.exit(ui.run("org.titanpocket.mixer", MixerApp, lock="titan-mixer"))

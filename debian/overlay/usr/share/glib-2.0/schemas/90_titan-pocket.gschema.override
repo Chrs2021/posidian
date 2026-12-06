@@ -1,0 +1,8 @@
+# The Titan Pocket's desktop defaults (docs/desktop.md, "Apps"). On Wayland,
+# GTK 3 takes its theme and font from these settings, not from
+# /etc/gtk-3.0/settings.ini. Compiled by build-rootfs.sh (glib-compile-schemas).
+[org.gnome.desktop.interface]
+gtk-theme='TitanWater'
+icon-theme='Adwaita'
+font-name='Atkinson Hyperlegible 16'
+color-scheme='prefer-dark'

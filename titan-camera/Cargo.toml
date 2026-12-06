@@ -1,0 +1,29 @@
+[package]
+name = "titan-camera"
+version = "0.1.0"
+edition = "2021"
+description = "Camera for the Titan Pocket: photos and video on the hardware ISP (GTK 4 + GStreamer, Rust)"
+license = "GPL-2.0-or-later"
+
+[features]
+# GTK 4.14 and later (Debian 13): the sink hands GTK its GL textures with their format and a sync
+# point (GdkGLTextureBuilder); without it GTK 4.18 refuses them and draws the view hot pink.
+# Needs a GTK 4.14+ sysroot (build.sh SUITE=trixie).
+gtk414 = ["gst-plugin-gtk4/gtk_v4_14"]
+
+[dependencies]
+gtk = { package = "gtk4", version = "0.9", features = ["v4_8"] }
+gst = { package = "gstreamer", version = "0.23", features = ["v1_22"] }
+gst-app = { package = "gstreamer-app", version = "0.23", features = ["v1_22"] }
+gst-video = { package = "gstreamer-video", version = "0.23", features = ["v1_22"] }
+# the preview straight from GStreamer's GL textures into GTK (gtk4paintablesink), no copy
+gst-plugin-gtk4 = { version = "0.13", features = ["wayland"] }
+async-channel = "2"
+libc = "0.2"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 4
+panic = "abort"
+strip = true

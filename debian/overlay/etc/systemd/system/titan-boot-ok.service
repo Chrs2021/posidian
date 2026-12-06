@@ -1,0 +1,14 @@
+# The image-based system (private/immutable-system.md): this boot of a system image came up, so
+# the ramdisk's count of tries starts again (at three failed boots in a row it goes back to the
+# previous image). Only when running from an image (the partition is at /sysroot then).
+[Unit]
+Description=Mark this system image's boot good
+ConditionPathExists=/sysroot/titan/current
+After=multi-user.target
+
+[Service]
+Type=oneshot
+ExecStart=/bin/sh -c 'echo 0 > /sysroot/titan/boot-tries'
+
+[Install]
+WantedBy=multi-user.target

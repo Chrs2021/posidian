@@ -1,0 +1,302 @@
+#!/usr/bin/python3
+"""
+titan-nfc-gui: touch-friendly NFC reader/writer for the Titan Pocket (GTK 4, titan_ui4).
+
+Reads NFC Forum tags (Type 2/4/5), writes URL/text NDEF records to Type 2
+tags (NTAG / Ultralight), and dumps MIFARE Classic cards with a key
+dictionary. The NFC work is done by titan-nfc (Rust): `titan-nfc watch` for
+live tap events, `titan-nfc write-*` to write, `titan-nfc classic-dump` to
+dump a MIFARE Classic card. Only one process may own the controller, so
+writing and dumping pause scanning.
+"""
+import os
+import subprocess
+import sys
+
+import titan_ui4 as ui
+import titan_water4 as water
+from gi.repository import GLib, Gtk
+
+TITAN_NFC = "/usr/local/bin/titan-nfc"
+# default MIFARE Classic key dictionary (see /etc/profile.d/titan-nfc.sh);
+# GUI launches don't read profile.d, so point classic-dump at it ourselves
+KEYS_FILE = "/usr/local/share/titan-nfc/mf_classic_dict.nfc"
+
+CSS = """
+.state { font-size: 26px; font-weight: bold; }
+.scanning { color: #9FE3FF; }
+.writing { color: #FFD24A; }
+.ok { color: #7BE07B; }
+.err { color: #FF6B7A; }
+.tagline { font-size: 22px; }
+.mono { font-family: "IBM Plex Mono", monospace; font-size: 19px; color: rgba(255, 255, 255, 0.78); }
+.ndef { font-size: 20px; color: white; }
+.info { font-size: 17px; color: rgba(255, 255, 255, 0.78); }
+.dump { font-family: "IBM Plex Mono", monospace; font-size: 15px; color: white; }
+.dumphdr { font-family: "IBM Plex Mono", monospace; font-size: 14px; color: rgba(255, 255, 255, 0.78); }
+entry { min-height: 52px; font-size: 21px; }
+"""
+
+MODES = (("read", "Read", "nfc"), ("url", "URL", "share"),
+         ("text", "Text", "edit"), ("mifare", "MIFARE", "lock"))
+
+
+class NfcApp(ui.AppWindow):
+    def __init__(self, app):
+        super().__init__(app, "NFC", "starting controller…")
+        ui.add_css(self.get_display(), CSS)
+        self.connect("close-request", self.on_quit)
+
+        self.watch = None          # running `titan-nfc watch`
+        self.oneshot = None        # running `titan-nfc write-*` / `classic-dump`
+        self.mode = "read"         # read | url | text | mifare
+
+        # the modes: the design's navigation slider (Read, write a URL or
+        # text, dump a MIFARE Classic card)
+        self.nav = water.NavSlider([(name, ui.ICONS[icon]) for _, name, icon in MODES])
+        self.nav.connect("changed", lambda n, i: self.set_mode(MODES[i][0]))
+        self.body.append(self.nav)
+
+        # the state card
+        card = water.panel((14, 18, 10, 18), spacing=6)
+        card.set_vexpand(True)
+        self.state = ui.label("", "state", wrap=True)      # errors can be long
+        card.inner.append(self.state)
+        self.taginfo = ui.label("", "tagline", wrap=True)
+        card.inner.append(self.taginfo)
+        self.uidline = ui.label("", "mono", wrap=True)
+        card.inner.append(self.uidline)
+        self.records = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=4)
+        self.records.set_margin_top(6)
+        self.scroll = ui.scroll(self.records)
+        card.inner.set_vexpand(True)
+        card.inner.append(self.scroll)
+        self.body.append(card)
+
+        # writing (URL, text): the entry and the button
+        self.writebox = Gtk.Box(spacing=10)
+        self.entry = Gtk.Entry()
+        self.entry.set_hexpand(True)
+        self.entry.set_placeholder_text("https://…")
+        self.entry.connect("activate", lambda e: self.do_write())
+        self.writebox.append(self.entry)
+        self.go = ui.GlassButton("Write to tag", icon=ui.ICONS["nfc"], kind="suggested")
+        self.go.connect("clicked", lambda b: self.do_write())
+        self.writebox.append(self.go)
+        self.body.append(self.writebox)
+
+        # dumping (MIFARE)
+        self.dumpbtn = ui.GlassButton("Dump card", icon=ui.ICONS["lock"], kind="suggested",
+                                      height=56)
+        self.dumpbtn.set_halign(Gtk.Align.CENTER)
+        self.dumpbtn.connect("clicked", lambda b: self.do_dump())
+        self.body.append(self.dumpbtn)
+        self.body.set_margin_bottom(14)
+
+        self.set_mode("read")
+        self.start_watch()
+
+    # ---- mode ----
+
+    def set_mode(self, mode):
+        if self.oneshot:            # a write or dump is running: stay
+            self.nav.select([m[0] for m in MODES].index(self.mode))
+            return
+        self.mode = mode
+        self.writebox.set_visible(mode in ("url", "text"))
+        self.dumpbtn.set_visible(mode == "mifare")
+        if mode == "url":
+            self.entry.set_placeholder_text("https://…")
+        elif mode == "text":
+            self.entry.set_placeholder_text("text to write")
+        if mode == "read":
+            self.start_watch()
+            self.show_scanning()
+        elif mode == "mifare":
+            # dumping needs exclusive access; stop scanning until Dump is tapped
+            self.stop_watch()
+            self.set_state("Tap “Dump card”, then hold a MIFARE Classic card", "writing")
+            self.taginfo.set_text("")
+            self.uidline.set_text("")
+            self.clear_records()
+        else:
+            self.stop_watch()
+            self.set_state("Enter %s, then tap a tag" % ("a URL" if mode == "url" else "text"),
+                           "writing")
+            self.clear_records()
+            self.entry.grab_focus()
+
+    # ---- display helpers ----
+
+    def set_state(self, text, css=None):
+        self.state.set_text(text)
+        for c in ("scanning", "writing", "ok", "err"):
+            self.state.remove_css_class(c)
+        if css:
+            self.state.add_css_class(css)
+
+    def show_scanning(self):
+        self.set_state("Hold a tag to the top of the phone", "scanning")
+        self.taginfo.set_text("")
+        self.uidline.set_text("")
+        self.clear_records()
+
+    def clear_records(self):
+        while self.records.get_first_child():
+            self.records.remove(self.records.get_first_child())
+
+    def add_record(self, text, css="ndef"):
+        lbl = ui.label(text, css, wrap=True)
+        lbl.set_selectable(True)
+        self.records.append(lbl)
+
+    def add_dump_line(self, text):
+        # "# ..." lines are headers/comments from classic-dump; dim them
+        lbl = ui.label(text, "dumphdr" if text.startswith("#") else "dump")
+        lbl.set_selectable(True)
+        self.records.append(lbl)
+        # keep the latest line in view
+        adj = self.scroll.scroller.get_vadjustment()
+        GLib.idle_add(lambda: adj.set_value(adj.get_upper()))
+
+    # ---- watch (read mode) ----
+
+    def start_watch(self):
+        if self.watch or self.oneshot:
+            return
+        try:
+            self.watch = subprocess.Popen([TITAN_NFC, "watch"], stdout=subprocess.PIPE,
+                                          stderr=subprocess.STDOUT, text=True, bufsize=1)
+        except OSError as e:
+            self.set_state(str(e), "err")
+            return
+        GLib.io_add_watch(self.watch.stdout, GLib.IO_IN | GLib.IO_HUP, self.on_watch_line)
+        self.show_scanning()
+
+    def stop_watch(self):
+        if self.watch:
+            self.watch.terminate()
+            try:
+                self.watch.wait(timeout=2)
+            except subprocess.TimeoutExpired:
+                self.watch.kill()
+            self.watch = None
+
+    def on_watch_line(self, source, condition):
+        if condition & GLib.IO_HUP and not (condition & GLib.IO_IN):
+            self.watch = None
+            if self.mode == "read":
+                self.set_state("controller stopped", "err")
+            return False
+        line = source.readline()
+        if not line:
+            self.watch = None
+            return False
+        self.handle_event(line.strip())
+        return True
+
+    def handle_event(self, line):
+        tag, _, rest = line.partition("|")
+        if tag == "READY":
+            self.header.set_subtitle(rest)
+        elif tag == "WAIT":
+            if self.mode == "read" and not self.taginfo.get_text():
+                self.show_scanning()
+        elif tag == "TAG":
+            desc, uid, sak = (rest.split("|") + ["", ""])[:3]
+            self.set_state("Tag detected", "ok")
+            self.taginfo.set_text(desc)
+            u = " ".join(uid[i:i + 2] for i in range(0, len(uid), 2))
+            self.uidline.set_text("UID %s%s" % (u, ("   SAK " + sak) if sak not in ("", "-") else ""))
+            self.clear_records()
+        elif tag == "NDEF":
+            self.add_record(rest)
+        elif tag == "INFO":
+            self.add_record(rest, "info")
+        elif tag == "END":
+            pass
+
+    # ---- write / dump (one-shot commands that own the controller) ----
+
+    def run_oneshot(self, cmd, busy_state, on_done, env=None):
+        """Stop scanning, run cmd, stream stdout to on_line, call on_done(rc)."""
+        self.stop_watch()
+        try:
+            self.oneshot = subprocess.Popen(cmd, stdout=subprocess.PIPE,
+                                            stderr=subprocess.STDOUT, text=True,
+                                            bufsize=1, env=env)
+        except OSError as e:
+            self.set_state(str(e), "err")
+            return False
+        self.set_state(*busy_state)
+        self._oneshot_done = on_done
+        GLib.io_add_watch(self.oneshot.stdout, GLib.IO_IN | GLib.IO_HUP, self._oneshot_line)
+        return True
+
+    def _oneshot_line(self, source, condition):
+        line = source.readline() if condition & GLib.IO_IN else ""
+        if line:
+            self._on_oneshot_line(line.rstrip("\n"))
+            return True
+        rc = self.oneshot.wait()
+        self.oneshot = None
+        self._oneshot_done(rc)
+        return False
+
+    def do_write(self):
+        value = self.entry.get_text().strip()
+        if not value:
+            return
+        cmd = [TITAN_NFC, "write-url" if self.mode == "url" else "write-text", value]
+        self.clear_records()
+        self._write_out = []
+        self.go.set_sensitive(False)
+        self._on_oneshot_line = lambda s: self._write_out.append(s.strip())
+        self.run_oneshot(cmd, ("Tap a tag to write…", "writing"), self.on_write_done)
+
+    def on_write_done(self, rc):
+        self.go.set_sensitive(True)
+        msg = " ".join(x for x in self._write_out if x) or ("done" if rc == 0 else "failed")
+        if rc == 0:
+            self.set_state("Written ✓  " + msg, "ok")
+        else:
+            self.set_state("Write failed: " + msg.replace("titan-nfc: ", ""), "err")
+
+    def do_dump(self):
+        cmd = [TITAN_NFC, "classic-dump"]
+        env = dict(os.environ)
+        if os.path.exists(KEYS_FILE):
+            env["TITAN_NFC_KEYS"] = KEYS_FILE
+        self.clear_records()
+        self.dumpbtn.set_sensitive(False)
+        self._dump_lines = 0
+        self._on_oneshot_line = self.on_dump_line
+        self.run_oneshot(cmd, ("Hold a MIFARE Classic card…", "writing"),
+                         self.on_dump_done, env=env)
+
+    def on_dump_line(self, line):
+        if not line:
+            return
+        self._dump_lines += 1
+        if self._dump_lines == 1:
+            self.set_state("Dumping card…", "writing")
+        self.add_dump_line(line)
+
+    def on_dump_done(self, rc):
+        self.dumpbtn.set_sensitive(True)
+        if rc == 0 and self._dump_lines:
+            self.set_state("Dump complete ✓", "ok")
+        elif self._dump_lines:
+            self.set_state("Dump finished (some sectors failed)", "err")
+        else:
+            self.set_state("No card dumped — tap “Dump card” and hold a card", "err")
+
+    def on_quit(self, *a):
+        self.stop_watch()
+        if self.oneshot:
+            self.oneshot.terminate()
+        return False
+
+
+if __name__ == "__main__":
+    sys.exit(ui.run("org.titanpocket.nfc", NfcApp, lock="titan-nfc-gui"))

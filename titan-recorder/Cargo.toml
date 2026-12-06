@@ -1,0 +1,24 @@
+[package]
+name = "titan-recorder"
+version = "0.1.0"
+edition = "2024"
+description = "the Voice recorder"
+license = "GPL-2.0-or-later"
+publish = false
+
+[[bin]]
+name = "titan-recorder"
+path = "src/main.rs"
+
+[dependencies]
+gtk = { package = "gtk4", version = "0.9", features = ["v4_8"] }
+gst = { package = "gstreamer", version = "0.23", features = ["v1_22"] }
+gst-app = { package = "gstreamer-app", version = "0.23", features = ["v1_22"] }
+libc = "0.2"
+titan-ui = { path = "../titan-ui" }
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 4
+strip = true

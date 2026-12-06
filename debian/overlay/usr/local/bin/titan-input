@@ -1,0 +1,483 @@
+#!/usr/bin/python3
+"""
+titan-input: keyboard settings for the Titan Pocket (GTK 4, titan_ui4).
+
+  Keyboard   key repeat delay and rate (applied live by the compositor)
+  Touchpad   the keyboard's touchpad as a pointing stick: rest a thumb and
+             lean it to scroll (speed, direction, dead zone), lean sideways on
+             Home to turn pages; titan-comp watches the file and applies them
+             at once (its pad.rs)
+  Backlight  light the keys while typing: on/off, brightness, how long
+  Shortcuts  record modifier key(s) + a key, and pick an app or an action
+
+Everything is stored in /var/lib/titan-input/input.ini, which the
+compositor (repeat rate, shortcuts; told to re-read it with SIGUSR1 to the
+desktop shell) and titan-kbd (backlight; watches the file) read.
+Shortcuts are matched on the raw keys held, so Alt (the symbol key), Sym and
+Fn work as modifiers; the compositor swallows the key, so it isn't typed.
+"""
+import os
+import subprocess
+import sys
+
+import titan_ui4 as ui
+import titan_water4 as water
+from gi.repository import GLib, Gtk
+
+CONFIG_DIR = "/var/lib/titan-input"
+CONFIG = os.path.join(CONFIG_DIR, "input.ini")
+WESTON_INI = "/etc/xdg/weston/weston.ini"
+# the desktop shell client (SIGUSR1: re-read input.ini, SIGUSR2: app drawer):
+# Weston's, or titan-shell (SIGUSR2 shows or hides Home; titan-comp follows
+# input.ini itself). Anchored: an unanchored `pkill -f` also matches any shell
+# whose own command line contains the name, e.g. the `sh -c` running a shortcut.
+SHELL_PROC = "'^/usr/local/(libexec/weston-desktop-shell|bin/titan-shell)'"
+LEVELS = 16
+
+DEFAULTS = {
+    ("keyboard", "repeat-rate"): "40",
+    ("keyboard", "repeat-delay"): "400",
+    ("backlight", "enabled"): "true",
+    ("backlight", "brightness"): "10",
+    ("backlight", "timeout"): "5",
+    ("touchpad", "scroll"): "true",
+    ("touchpad", "speed"): "1.0",
+    ("touchpad", "reverse"): "false",
+    ("touchpad", "home-pages"): "true",
+    ("touchpad", "deadzone-mm"): "2.0",
+}
+
+# evdev codes of keys that act as modifiers on this keyboard
+MODIFIERS = {
+    100: "Alt", 56: "Alt", 42: "Shift", 54: "Shift", 127: "Sym", 183: "Fn",
+    29: "Ctrl", 97: "Ctrl", 125: "Meta", 126: "Meta",
+}
+MOD_ORDER = ["Fn", "Sym", "Ctrl", "Meta", "Alt", "Shift"]
+KEY_NAMES = {57: "Space", 28: "Enter", 14: "Del", 158: "Back", 580: "Menu",
+             15: "Tab", 1: "Esc", 103: "Up", 108: "Down", 105: "Left", 106: "Right"}
+for _row, _first in (("QWERTYUIOP", 16), ("ASDFGHJKL", 30), ("ZXCVBNM", 44)):
+    for _i, _c in enumerate(_row):
+        KEY_NAMES[_first + _i] = _c
+for _i, _c in enumerate("1234567890"):
+    KEY_NAMES[2 + _i] = _c
+
+ACTIONS = [   # (label, command) shown before the apps
+    ("Open the app drawer", "pkill -USR2 -f " + SHELL_PROC),
+    ("Toggle keyboard backlight", "titan-kbd toggle"),
+    ("Brightness up", "titan-brightness up"),
+    ("Brightness down", "titan-brightness down"),
+    ("Toggle location (GPS)", "titan-location toggle"),
+]
+
+CSS = """
+.hint { font-size: 17px; color: rgba(255, 255, 255, 0.78); }
+.combo { font-family: monospace; font-size: 21px; font-weight: bold; }
+.recording { color: #FFD24A; }
+.what { font-size: 19px; }
+entry { min-height: 52px; }
+dropdown > button { min-height: 52px; font-size: 19px; }
+"""
+
+
+# ---- input.ini (sections may repeat: one [shortcut] per shortcut) ----
+
+def read_ini():
+    """[(section, [[key, value], ...]), ...] in file order"""
+    sections = [("", [])]
+    try:
+        text = open(CONFIG).read()
+    except OSError:
+        text = ""
+    for line in text.splitlines():
+        bare = line.strip()
+        if not bare or bare[0] in "#;":
+            continue
+        if bare.startswith("[") and bare.endswith("]"):
+            sections.append((bare[1:-1].strip(), []))
+        elif "=" in bare:
+            k, v = bare.split("=", 1)
+            sections[-1][1].append([k.strip(), v.strip()])
+    return sections
+
+
+def write_ini(sections):
+    out = ["# Titan Pocket input settings (written by titan-input)"]
+    for name, items in sections:
+        if not name and not items:
+            continue
+        if name:
+            out += ["", "[%s]" % name]
+        out += ["%s=%s" % (k, v) for k, v in items]
+    os.makedirs(CONFIG_DIR, exist_ok=True)
+    tmp = CONFIG + ".tmp"
+    with open(tmp, "w") as f:
+        f.write("\n".join(out) + "\n")
+    os.replace(tmp, CONFIG)     # titan-kbd watches for the rename
+
+
+def get(sections, section, key):
+    for name, items in sections:
+        if name == section:
+            for k, v in items:
+                if k == key:
+                    return v
+    return DEFAULTS.get((section, key), "")
+
+
+def put(sections, section, key, value):
+    for name, items in sections:
+        if name == section:
+            for item in items:
+                if item[0] == key:
+                    item[1] = value
+                    return
+            items.append([key, value])
+            return
+    sections.append((section, [[key, value]]))
+
+
+def shortcuts(sections):
+    out = []
+    for name, items in sections:
+        if name == "shortcut":
+            out.append(dict(items))
+    return out
+
+
+def set_shortcuts(sections, entries):
+    kept = [s for s in sections if s[0] != "shortcut"]
+    for e in entries:
+        kept.append(("shortcut", [[k, e[k]] for k in ("label", "action", "key", "modifiers", "command")
+                                  if k in e]))
+    return kept
+
+
+def apps():
+    """(name, command) of the dock and drawer apps, from weston.ini"""
+    found, section, cur = [], None, {}
+    try:
+        lines = open(WESTON_INI).read().splitlines()
+    except OSError:
+        return found
+    for line in lines + ["[end]"]:
+        bare = line.strip()
+        if bare.startswith("["):
+            if section in ("dock-item", "drawer-item") and cur.get("name") and cur.get("path"):
+                found.append((cur["name"], cur["path"]))
+            section, cur = bare[1:-1], {}
+        elif "=" in bare and not bare.startswith("#"):
+            k, v = bare.split("=", 1)
+            cur[k.strip()] = v.strip()
+    return found
+
+
+def combo_label(mods, key):
+    names = sorted({MODIFIERS.get(m, "Key %d" % m) for m in mods},
+                   key=lambda n: MOD_ORDER.index(n) if n in MOD_ORDER else 99)
+    return " + ".join(names + [KEY_NAMES.get(key, "Key %d" % key)])
+
+
+def tell_compositor():
+    subprocess.run(["pkill", "-USR1", "-f", SHELL_PROC.strip("'")],
+                   stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+
+# ---- UI ----
+
+def slider(label, lo, hi, step, value, fmt, on_change):
+    """a water slider over lo..hi, its value shown by fmt"""
+    sl = water.WaterSlider(label, value, lo=lo, hi=hi, step=step, fmt=fmt)
+    sl.connect("value-changed", lambda s, v: on_change(v))
+    return sl
+
+
+def switch(label, active, on_toggle, hint=""):
+    sw = water.WaterCheck(label, hint, active)
+    sw.connect("toggled", lambda s, on: on_toggle(on))
+    return sw
+
+
+def hint(text):
+    return ui.label(text, "hint", wrap=True)
+
+
+def page_box():
+    page = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=12)
+    page.set_margin_bottom(18)
+    return page
+
+
+class InputApp(ui.AppWindow):
+    def __init__(self, app):
+        super().__init__(app, "Input", "Keyboard, touchpad, backlight, shortcuts")
+        ui.add_css(self.get_display(), CSS)
+
+        self.ini = read_ini()
+        self.save_timer = 0
+        self.compositor_dirty = False
+        self.recording = False
+        self.held = set()
+        self.captured = None        # (mods, key)
+
+        self.nav = water.NavSlider([("Keyboard", ui.ICONS["keyboard"]),
+                                    ("Touchpad", ui.ICONS["drop"]),
+                                    ("Backlight", ui.ICONS["sun"]),
+                                    ("Shortcuts", ui.ICONS["edit"])])
+        self.body.append(self.nav)
+        self.stack = Gtk.Stack()
+        self.stack.set_vexpand(True)
+        self.stack.set_transition_type(Gtk.StackTransitionType.CROSSFADE)
+        for i, page in enumerate((self.keyboard_page(), self.touchpad_page(),
+                                  self.backlight_page(), self.shortcuts_page())):
+            self.stack.add_named(ui.scroll(page), str(i))
+        self.body.append(self.stack)
+        # the page changes as the pill lands
+        self.nav.connect("changed", lambda n, i: GLib.timeout_add(
+            200, lambda: self.stack.set_visible_child_name(str(self.nav.index)) or False))
+
+        keys = Gtk.EventControllerKey()
+        keys.set_propagation_phase(Gtk.PropagationPhase.CAPTURE)
+        keys.connect("key-pressed", lambda c, kv, code, st: self.on_key(code, True))
+        keys.connect("key-released", lambda c, kv, code, st: self.on_key(code, False))
+        self.add_controller(keys)
+
+    # ---- saving ----
+
+    def changed(self, section, key, value, compositor=False):
+        put(self.ini, section, key, value)
+        self.compositor_dirty |= compositor
+        if self.save_timer:
+            GLib.source_remove(self.save_timer)
+        self.save_timer = GLib.timeout_add(300, self.save)
+
+    def save(self):
+        self.save_timer = 0
+        write_ini(self.ini)
+        if self.compositor_dirty:
+            self.compositor_dirty = False
+            tell_compositor()
+        return False
+
+    # ---- Keyboard ----
+
+    def keyboard_page(self):
+        page = page_box()
+        delay = int(get(self.ini, "keyboard", "repeat-delay"))
+        rate = int(get(self.ini, "keyboard", "repeat-rate"))
+        p = water.panel((6, 18, 8, 18))
+        p.inner.append(slider("Delay before repeat", 150, 1000, 10, delay,
+                              lambda v: "%d ms" % v,
+                              lambda v: self.changed("keyboard", "repeat-delay", str(int(v)),
+                                                     True)))
+        p.inner.append(slider("Repeat rate", 0, 60, 1, rate,
+                              lambda v: "off" if v == 0 else "%d / s" % v,
+                              lambda v: self.changed("keyboard", "repeat-rate", str(int(v)),
+                                                     True)))
+        page.append(p)
+        page.append(hint("Hold a key in the box to try it:"))
+        page.append(Gtk.Entry())
+        return page
+
+    # ---- Touchpad ----
+
+    def touchpad_page(self):
+        page = page_box()
+        on = lambda key: get(self.ini, "touchpad", key) in ("true", "1", "yes", "on")
+        num = lambda key: float(get(self.ini, "touchpad", key) or DEFAULTS[("touchpad", key)])
+        put_flag = lambda key: lambda v: self.changed("touchpad", key, "true" if v else "false")
+
+        p = water.panel((4, 18, 4, 18))
+        p.inner.append(switch("Scroll with the touchpad", on("scroll"), put_flag("scroll"),
+                              "rest a thumb on the keys and lean it"))
+        p.inner.append(switch("Reverse direction", on("reverse"), put_flag("reverse"),
+                              "off: lean down to see further down"))
+        page.append(p)
+        p = water.panel((6, 18, 8, 18))
+        p.inner.append(slider("Scroll speed", 0.5, 3.0, 0.25, num("speed"),
+                              lambda v: "%g\u00d7" % v,
+                              lambda v: self.changed("touchpad", "speed", "%g" % v)))
+        page.append(p)
+        p = water.panel((4, 18, 4, 18))
+        p.inner.append(slider("Lean before it moves", 0.5, 3.0, 0.25, num("deadzone-mm"),
+                              lambda v: "%g mm" % v,
+                              lambda v: self.changed("touchpad", "deadzone-mm", "%g" % v)))
+        page.append(p)
+        p = water.panel((4, 18, 4, 18))
+        p.inner.append(switch("Turn Home\u2019s pages", on("home-pages"), put_flag("home-pages"),
+                              "lean sideways on Home; hold to keep turning"))
+        page.append(p)
+        page.append(hint("The further you lean, the faster it scrolls. Apps scroll where you "
+                         "last touched the screen. Typing doesn\u2019t scroll."))
+        return page
+
+    # ---- Backlight ----
+
+    def backlight_page(self):
+        page = page_box()
+        enabled = get(self.ini, "backlight", "enabled") in ("true", "1", "yes", "on")
+        level = int(get(self.ini, "backlight", "brightness"))
+        timeout = int(get(self.ini, "backlight", "timeout"))
+
+        p = water.panel((4, 18, 4, 18))
+        p.inner.append(switch("Light the keys while typing", enabled,
+                              lambda on: self.changed("backlight", "enabled",
+                                                      "true" if on else "false")))
+        page.append(p)
+        p = water.panel((6, 18, 8, 18))
+        p.inner.append(slider("Brightness", 1, LEVELS, 1, level,
+                              lambda v: "%d of %d" % (v, LEVELS),
+                              lambda v: self.changed("backlight", "brightness", str(int(v)))))
+        self.timeout_slider = slider("Turn off after", 1, 30, 1, timeout or 5,
+                                     lambda v: "%d s" % v,
+                                     lambda v: self.changed("backlight", "timeout", str(int(v))))
+        p.inner.append(self.timeout_slider)
+        page.append(p)
+
+        def always(on):
+            self.timeout_slider.set_sensitive(not on)
+            self.changed("backlight", "timeout",
+                         "0" if on else str(int(self.timeout_slider.real())))
+        p = water.panel((4, 18, 4, 18))
+        p.inner.append(switch("Stay on while the screen is on", timeout == 0, always))
+        self.timeout_slider.set_sensitive(timeout != 0)
+        page.append(p)
+        page.append(hint("Changes light the keys so you can see them."))
+        return page
+
+    # ---- Shortcuts ----
+
+    def shortcuts_page(self):
+        page = page_box()
+        page.append(hint("Hold Alt, Sym, Shift or Fn and press another key to launch an "
+                         "app or run an action, from anywhere."))
+
+        p = water.panel((4, 18, 4, 18))
+        self.list = Gtk.ListBox()
+        self.list.set_selection_mode(Gtk.SelectionMode.NONE)
+        p.inner.append(self.list)
+        page.append(p)
+
+        # the editor: record, pick, save
+        ed = water.panel((12, 18, 12, 18), spacing=10)
+        rec = Gtk.Box(spacing=12)
+        self.record_btn = ui.GlassButton("Record keys", icon=ui.ICONS["keyboard"])
+        self.record_btn.connect("clicked", lambda b: self.start_recording())
+        rec.append(self.record_btn)
+        self.combo_lbl = ui.label("no keys yet", "combo", ellipsize=True)
+        self.combo_lbl.set_hexpand(True)
+        rec.append(self.combo_lbl)
+        ed.inner.append(rec)
+
+        self.choices = [(name, cmd) for name, cmd in ACTIONS] + \
+                       [("Open " + name, path) for name, path in apps()] + \
+                       [("Custom command…", None)]
+        self.action = Gtk.DropDown.new_from_strings([name for name, _ in self.choices])
+        self.action.connect("notify::selected", lambda d, p: self.custom.set_visible(
+            self.choices[d.get_selected()][1] is None))
+        ed.inner.append(self.action)
+        self.custom = Gtk.Entry()
+        self.custom.set_placeholder_text("command, e.g. foot -e htop")
+        self.custom.set_visible(False)
+        ed.inner.append(self.custom)
+
+        add = ui.GlassButton("Save shortcut", icon=ui.ICONS["check"], kind="suggested")
+        add.set_halign(Gtk.Align.START)
+        add.connect("clicked", lambda b: self.save_shortcut())
+        ed.inner.append(add)
+        self.editor_msg = hint("")
+        self.editor_msg.set_visible(False)
+        ed.inner.append(self.editor_msg)
+        page.append(ed)
+
+        self.refresh_list()
+        return page
+
+    def refresh_list(self):
+        while self.list.get_first_child():
+            self.list.remove(self.list.get_first_child())
+        entries = shortcuts(self.ini)
+        if not entries:
+            self.list.append(hint("No shortcuts yet."))
+        for i, e in enumerate(entries):
+            box = Gtk.Box(spacing=10)
+            box.append(ui.label(e.get("label", "?"), "combo"))
+            what = ui.label("→  " + e.get("action", e.get("command", "")), "what",
+                            ellipsize=True)
+            what.set_hexpand(True)
+            box.append(what)
+            delete = ui.GlassButton("Delete", kind="destructive", height=46, size=16)
+            delete.connect("clicked", lambda b, i=i: self.delete_shortcut(i))
+            box.append(delete)
+            self.list.append(box)
+
+    def say(self, text):
+        self.editor_msg.set_text(text)
+        self.editor_msg.set_visible(bool(text))
+
+    def start_recording(self):
+        self.recording = True
+        self.held.clear()
+        self.captured = None
+        self.combo_lbl.set_text("press the keys…")
+        self.combo_lbl.add_css_class("recording")
+        self.record_btn.set_sensitive(False)
+        self.say("Hold a modifier (Alt, Sym, Shift, Fn) and press a key. "
+                                 "A combination that's already a shortcut won't reach here: "
+                                 "delete it first.")
+        self.grab_focus()
+
+    def on_key(self, keycode, pressed):
+        if not self.recording:
+            return False
+        code = keycode - 8          # XKB keycode -> evdev
+        if code in MODIFIERS:
+            (self.held.add if pressed else self.held.discard)(code)
+            return True
+        if pressed:
+            if not self.held:
+                self.say("Hold a modifier key too (Alt, Sym, Shift or Fn).")
+                return True
+            self.captured = (sorted(self.held), code)
+            self.recording = False
+            self.record_btn.set_sensitive(True)
+            self.combo_lbl.remove_css_class("recording")
+            self.combo_lbl.set_text(combo_label(*self.captured))
+            self.say("Pick what it does, then Save.")
+        return True
+
+    def save_shortcut(self):
+        if not self.captured:
+            self.say("Record the keys first.")
+            return
+        name, cmd = self.choices[self.action.get_selected()]
+        if cmd is None:
+            cmd = self.custom.get_text().strip()
+            name = cmd
+            if not cmd:
+                self.say("Type the command to run.")
+                return
+        mods, key = self.captured
+        mod_str = ",".join(str(m) for m in mods)
+        entries = [e for e in shortcuts(self.ini)
+                   if not (e.get("key") == str(key) and e.get("modifiers") == mod_str)]
+        entries.append({"label": combo_label(mods, key), "action": name,
+                        "key": str(key), "modifiers": mod_str, "command": cmd})
+        self.ini = set_shortcuts(self.ini, entries)
+        write_ini(self.ini)
+        tell_compositor()
+        self.captured = None
+        self.combo_lbl.set_text("no keys yet")
+        self.say("Saved: %s → %s" % (entries[-1]["label"], name))
+        self.refresh_list()
+
+    def delete_shortcut(self, index):
+        entries = shortcuts(self.ini)
+        del entries[index]
+        self.ini = set_shortcuts(self.ini, entries)
+        write_ini(self.ini)
+        tell_compositor()
+        self.refresh_list()
+
+
+if __name__ == "__main__":
+    sys.exit(ui.run("org.titanpocket.input", InputApp, lock="titan-input"))

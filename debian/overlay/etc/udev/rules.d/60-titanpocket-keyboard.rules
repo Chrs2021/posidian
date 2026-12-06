@@ -1,0 +1,4 @@
+# The AW9523 keyboard has no Esc/number row, so udev's input_id only tags it
+# ID_INPUT_KEY. Mark it a keyboard so libinput pairs it with the keyboard
+# touchpad (disable-while-typing) and compositors treat it as one.
+SUBSYSTEM=="input", KERNEL=="event*", ATTRS{name}=="aw9523-key", ENV{ID_INPUT_KEYBOARD}="1"

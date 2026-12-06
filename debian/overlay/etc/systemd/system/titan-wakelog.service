@@ -1,0 +1,12 @@
+[Unit]
+Description=What wakes the phone from sleep, wake by wake (/var/log/titan-wakelog)
+After=local-fs.target
+
+[Service]
+ExecStart=/usr/local/bin/titan-wakelog
+Restart=always
+RestartSec=10
+Nice=10
+
+[Install]
+WantedBy=multi-user.target

@@ -1,0 +1,19 @@
+# The rear flash LEDs (camera flash and torch) refuse to light while the
+# MediaTek flashlight core thinks the battery is low (power throttling,
+# "pt", strict mode). Its battery-percentage source is the PMIC's own fuel
+# gauge (battery_get_uisoc), which this board doesn't use: the real gauge is
+# the OZ8806 (power_supply oz8806-battery), and the MediaTek one reads -1 or
+# stale values. So the percentage notifier is stopped, and the flash's stale
+# low-battery flag cleared. Its low-VOLTAGE protection (the PMIC's battery
+# voltage comparator) stays: strict mode still blocks the flash then.
+# docs/camera.md, "Flash".
+[Unit]
+Description=Flash: ignore the unused MediaTek gauge's battery percentage
+
+[Service]
+Type=oneshot
+ExecStart=/bin/sh -c 'echo 1 > "/sys/devices/platform/1000d000.pwrap/1000d000.pwrap:mt6358-pmic/mt-pmic/battery_percent_protect_stop" && echo "0 0 0 1" > /sys/class/flashlight_core/flashlight/flashlight_pt'
+RemainAfterExit=yes
+
+[Install]
+WantedBy=multi-user.target

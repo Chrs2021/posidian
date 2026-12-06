@@ -1,0 +1,21 @@
+[package]
+name = "titan-phone"
+version = "0.1.0"
+edition = "2021"
+description = "The phone's services: signal for the status bar, incoming calls, and more as they move from Python"
+license = "GPL-2.0-or-later"
+
+[dependencies]
+titan-session = { path = "../titan-session" }
+titan-dnd = { path = "../titan-dnd" }
+# the SIM's carrier: APNs (titan-ltedata)
+titan-carrier = { path = "../titan-carrier" }
+# the call log (the store alone: no TLS, no accounts)
+titan-contacts = { path = "../titan-contacts", default-features = false }
+
+[profile.release]
+opt-level = 3
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = true

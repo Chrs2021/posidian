@@ -1,0 +1,29 @@
+[package]
+name = "titan-comp"
+version = "0.1.0"
+edition = "2024"
+description = "The Titan Pocket's Wayland compositor (nested in Weston, or on the display: --drm)"
+publish = false
+
+[dependencies]
+fontdue = "0.9"
+libc = "0.2"
+titan-sensord = { path = "../titan-sensord" }
+titan-pad = { path = "../titan-pad" }
+png = "0.17"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3.16", features = ["env-filter"] }
+
+# Smithay master, pinned: background_effect (blur) and image_copy_capture are not in 0.7.0
+[dependencies.smithay]
+git = "https://github.com/Smithay/smithay.git"
+rev = "4d80d1c53b2303a3672de41a0a0f9bcbc572fdce"
+default-features = false
+features = ["backend_winit", "backend_drm", "backend_gbm", "backend_libinput", "backend_udev", "wayland_frontend", "desktop", "renderer_gl"]
+
+# Smithay with our patches (patches/, applied by build.sh into out/smithay-titan)
+[patch."https://github.com/Smithay/smithay.git"]
+smithay = { path = "../../out/smithay-titan" }
+
+[profile.release]
+debug = 1

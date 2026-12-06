@@ -1,0 +1,155 @@
+# Build a pOSidian community release from source and put it in a draft GitHub release
+# (ci/README.md). Run it from the Actions tab or with
+#   gh workflow run release.yml -f tag=r1
+# Everything is built on GitHub's arm64 runners: the kernel in Ubuntu 20.04 (the Mac's build
+# container's system) from the kernel repository's patches on Linux 6.12.118; every program from
+# this repository, and the image from Debian's packages, in Debian 13, against Debian 13. No file from a phone goes in; each phone
+# copies its own vendor files at first boot. The release stays a draft until someone publishes it.
+name: release
+
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag (e.g. r1); the image is named deb13-community-TAG"
+        required: true
+      release:
+        description: "Make the draft release (off: build only, the archive as a workflow artifact)"
+        type: boolean
+        default: true
+
+permissions:
+  contents: read
+
+env:
+  # the kernel repository's commit to build from (its kernel-6.12 patches, tools and modules)
+  KERNEL_REPO: Chrs2021/TitanPocket-OpenLinux
+  KERNEL_REF: mainline-6.12
+
+jobs:
+  kernel:
+    runs-on: ubuntu-24.04-arm
+    container:
+      image: ubuntu:20.04
+      options: --privileged
+    timeout-minutes: 240
+    steps:
+      - name: Tools for checkout
+        run: apt-get update -qq && DEBIAN_FRONTEND=noninteractive apt-get install -y -qq git ca-certificates >/dev/null
+      - uses: actions/checkout@v4
+        with:
+          path: posidian
+      - uses: actions/checkout@v4
+        with:
+          repository: ${{ env.KERNEL_REPO }}
+          ref: ${{ env.KERNEL_REF }}
+          path: kernel-repo
+          fetch-depth: 1
+      - name: Build host
+        run: KERNEL=1 bash posidian/ci/setup-host.sh posidian kernel-repo
+      - name: Kernel and modules
+        run: bash posidian/ci/build-release.sh kernel
+      - name: Pack
+        run: |
+          tar -C / -cf kernel.tar workspace/out/mainline root/titan-6.12.118-build/staging \
+            $(cd / && ls -d workspace/modules/*/out612)
+      - uses: actions/upload-artifact@v4
+        with:
+          name: kernel
+          path: kernel.tar
+          retention-days: 7
+
+  apps:
+    runs-on: ubuntu-24.04-arm
+    container:
+      image: debian:trixie
+      options: --privileged
+    timeout-minutes: 360
+    steps:
+      - name: Tools for checkout
+        run: apt-get update -qq && DEBIAN_FRONTEND=noninteractive apt-get install -y -qq git ca-certificates >/dev/null
+      - uses: actions/checkout@v4
+        with:
+          path: posidian
+      - uses: actions/checkout@v4
+        with:
+          repository: ${{ env.KERNEL_REPO }}
+          ref: ${{ env.KERNEL_REF }}
+          path: kernel-repo
+          fetch-depth: 1
+      - name: Build host
+        run: bash posidian/ci/setup-host.sh posidian kernel-repo
+      - name: Programs
+        run: bash posidian/ci/build-release.sh apps
+      - name: Pack
+        run: |
+          # the builds, without the fetched sources and build trees they came from
+          tar -C / -cf apps.tar --exclude=workspace/out/smithay-titan --exclude=workspace/out/libcamera-src \
+            --exclude=workspace/out/aac-src --exclude='workspace/out/gtk4-layer-shell/gtk4-layer-shell-*' \
+            --exclude=workspace/out/dict-src workspace/out \
+            $(cd / && readlink -f workspace/userspace | sed 's#^/##')/build
+      - uses: actions/upload-artifact@v4
+        with:
+          name: apps
+          path: apps.tar
+          retention-days: 7
+
+  image:
+    needs: [kernel, apps]
+    runs-on: ubuntu-24.04-arm
+    container:
+      image: debian:trixie
+      options: --privileged
+    timeout-minutes: 180
+    steps:
+      - name: Tools for checkout
+        run: apt-get update -qq && DEBIAN_FRONTEND=noninteractive apt-get install -y -qq git ca-certificates >/dev/null
+      - uses: actions/checkout@v4
+        with:
+          path: posidian
+      - uses: actions/checkout@v4
+        with:
+          repository: ${{ env.KERNEL_REPO }}
+          ref: ${{ env.KERNEL_REF }}
+          path: kernel-repo
+          fetch-depth: 1
+      - name: Build host
+        run: bash posidian/ci/setup-host.sh posidian kernel-repo
+      - uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+      - name: Unpack
+        run: |
+          tar -C / -xf artifacts/kernel/kernel.tar
+          tar -C / -xf artifacts/apps/apps.tar
+          rm -rf artifacts
+      - name: Image, boot images and bundle
+        run: bash posidian/ci/build-release.sh image "deb13-community-${{ inputs.tag }}"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release
+          path: |
+            /workspace/out/release/*.tar.xz
+            /workspace/out/release/*.sha256
+          compression-level: 0
+          retention-days: 14
+
+  release:
+    if: ${{ inputs.release }}
+    needs: image
+    runs-on: ubuntu-24.04-arm
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: release
+          path: release
+      - name: Draft release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "${{ inputs.tag }}" --draft --target "${{ github.sha }}" \
+            --title "pOSidian community release ${{ inputs.tag }}" --notes-file docs/release-notes.md \
+            release/*.tar.xz release/*.sha256

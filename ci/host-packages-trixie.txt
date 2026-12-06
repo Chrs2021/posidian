@@ -1,0 +1,39 @@
+# The build host's packages on Debian 13 (the apps and image jobs' job container): the Mac's
+# Ubuntu 20.04 build container's list (host-packages.txt) with Debian 13's names, less its base
+# system and libraries, which come with these
+aapt
+android-sdk-libsparse-utils
+apksigner
+bc
+binutils-multiarch
+bison
+build-essential
+busybox-static
+bzip2
+ca-certificates
+clang
+cpio
+curl
+debootstrap
+dovecot-imapd
+dovecot-pop3d
+e2fsprogs
+erofs-utils
+fdisk
+flex
+git
+gnupg
+gpgv
+kmod
+libclang-dev
+libdrm-dev
+libssl-dev
+lld
+lz4
+patch
+pkg-config
+python3
+python3-pip
+python3-qrcode
+rsync
+xz-utils

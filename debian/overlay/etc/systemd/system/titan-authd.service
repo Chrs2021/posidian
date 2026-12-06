@@ -1,0 +1,12 @@
+[Unit]
+Description=Screen lock secret (PIN or password) and fingerprint for the lock screen
+Before=titan-desktop.service
+
+[Service]
+ExecStart=/usr/local/sbin/titan-authd
+Restart=always
+RestartSec=1
+UMask=0022
+
+[Install]
+WantedBy=multi-user.target

@@ -1,0 +1,27 @@
+[package]
+name = "titan-airdrop"
+version = "0.1.0"
+edition = "2024"
+description = "AirDrop sessions for the Titan Pocket: AWDL (titan-awdl, OWL), the BLE wake-up and OpenDrop, as JSON events"
+# GPL-3: OpenDrop (opendrop/) and OWL, ported into it, are GPL-3.0-or-later
+license = "GPL-3.0-or-later"
+publish = false
+
+[[bin]]
+name = "titan-airdrop"
+path = "src/main.rs"
+
+[dependencies]
+titan-session = { path = "../titan-session" }
+serde_json = "1"
+libc = "0.2"
+# OpenDrop's port (src/opendrop): TLS, binary plists, gzip/zlib
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12", "logging"] }
+plist = "1"
+flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 4
+strip = true

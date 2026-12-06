@@ -1,0 +1,24 @@
+[package]
+name = "titan-vendor"
+version = "0.1.0"
+edition = "2024"
+description = "titan-vendor-files: copies the phone's own vendor files (firmware, GPS patch, camera and encoder tables) from its Android vendor partition at first boot"
+license = "GPL-2.0-or-later"
+publish = false
+
+[lib]
+name = "titan_vendor"
+path = "src/lib.rs"
+
+[[bin]]
+name = "titan-vendor-files"
+path = "src/main.rs"
+
+[dependencies]
+serde_json = "1"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 4
+strip = true

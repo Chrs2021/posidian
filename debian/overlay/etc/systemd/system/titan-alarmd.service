@@ -1,0 +1,13 @@
+[Unit]
+Description=Alarms: rings them, waking the phone from sleep (titan-alarmd)
+After=titan-powerkey.service
+
+[Service]
+# shared state (/var/lib/titan-*): writable by the titan group too (docs/desktop.md, "The session user")
+UMask=0002
+ExecStart=/usr/local/sbin/titan-alarmd
+Restart=always
+RestartSec=3
+
+[Install]
+WantedBy=multi-user.target

@@ -1,0 +1,34 @@
+[package]
+name = "titan-setup"
+version = "0.1.0"
+edition = "2024"
+description = "The first-boot setup (Wi-Fi, time zone, screen lock, accounts, radios, SSH) and its root helper for the SSH step"
+license = "GPL-2.0-or-later"
+publish = false
+
+[lib]
+name = "titan_setup"
+path = "src/lib.rs"
+
+[[bin]]
+name = "titan-setup"
+path = "src/main.rs"
+
+[[bin]]
+name = "titan-setup-ssh"
+path = "src/bin/ssh.rs"
+
+[dependencies]
+gtk = { package = "gtk4", version = "0.9", features = ["v4_8"] }
+serde_json = "1"
+libc = "0.2"
+titan-ui = { path = "../titan-ui" }
+titan-auth = { path = "../titan-auth" }
+titan-account = { path = "../titan-account" }
+titan-session = { path = "../titan-session" }
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 4
+strip = true

@@ -1,0 +1,192 @@
+#!/usr/bin/python3
+"""
+titan-controls4: the "Controls" design board in GTK 4 with titan_water4's
+water controls: a Settings page with the navigation slider (Display, Sound,
+Glass), and per section a panel of sliders, a radio group and checkboxes, in
+a kinetic scroller with the water scroll bar. Every control is a spring; the
+sliders' thumbs are droplets that refract the channel and lean their light
+with the phone's tilt.
+
+Keys: Tab moves between controls; Left/Right switch sections (on the nav
+slider) or step a slider; Up/Down choose a radio option; Space toggles a
+checkbox; Esc or Back closes.
+
+TITAN_WATER_STATS=1, TITAN_WATER_SHOT=/tmp/x: see titan_water4.debug;
+TITAN_WATER_SCRIPT=1 drives the controls by itself, a simulated drag
+included (for the screenshots).
+"""
+import os
+import sys
+
+os.environ.setdefault("GTK_A11Y", "none")
+import gi  # noqa: E402
+
+gi.require_version("Gtk", "4.0")
+gi.require_version("Gdk", "4.0")
+from gi.repository import Gdk, GLib, Gtk  # noqa: E402
+
+import titan_water4 as water  # noqa: E402
+
+TABS = [
+    ("Display", "M16 12a4 4 0 1 1-8 0a4 4 0 0 1 8 0zM12 2.5v2M12 19.5v2M2.5 12h2M19.5 12h2"
+                "M5.3 5.3l1.4 1.4M17.3 17.3l1.4 1.4M5.3 18.7l1.4-1.4M17.3 6.7l1.4-1.4"),
+    ("Sound", "M4 9h4l5-4v14l-5-4H4zM17 9a4 4 0 0 1 0 6M19.5 6.5a8 8 0 0 1 0 11"),
+    ("Glass", "M12 3c3.5 4.5 6 7.8 6 11a6 6 0 0 1-12 0c0-3.2 2.5-6.5 6-11z"),
+]
+# the board's sections: sliders, the radio group, the checkboxes
+PANELS = [
+    ([("Brightness", 62), ("Glass frost", 40)],
+     ("Wallpaper", [("Aurora", "teal and violet"), ("Lagoon", "deep water"),
+                    ("Dusk", "warm evening")], 1),
+     [("Keyboard hints", "Letters on the home tiles", True),
+      ("Dim after 30 s", "When nothing moves", False),
+      ("Lock to portrait", "Ignore the sensors", True)]),
+    ([("Headphones", 21), ("Speaker", 72)],
+     ("Output", [("Speaker", "bottom grille"), ("Headphones", "3.5 mm jack"),
+                 ("Bluetooth", "not paired")], 1),
+     [("Key clicks", "Sound on each key", False),
+      ("Droplet haptics", "A buzz when a droplet is poked", True),
+      ("FM on headphones", "The cable is the antenna", True)]),
+    ([("Blur strength", 55), ("Surface tension", 50)],
+     ("Droplet size", [("Small", "96 px"), ("Medium", "118 px"), ("Large", "140 px")], 1),
+     [("Blur behind apps", "Live, follows what moves", True),
+      ("Bend at the edges", "Droplet refraction", True),
+      ("Ripples", "After a poke", True)]),
+]
+
+CSS = b"""
+window { background: none; color: #FFFFFF; font-family: "Atkinson Hyperlegible"; }
+.title { font-size: 26px; font-weight: 700; text-shadow: 0 1px 2px rgba(0,0,0,0.35); }
+"""
+
+
+def build(app):
+    win = Gtk.ApplicationWindow(application=app, title="Settings")
+    win.set_decorated(False)
+    css = Gtk.CssProvider()
+    css.load_from_data(CSS)
+    Gtk.StyleContext.add_provider_for_display(win.get_display(), css,
+                                              Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION)
+    water.install_css(win.get_display())
+    wall = water.wallpaper_texture(os.environ.get("TITAN_WATER_WALLPAPER", "lagoon"), 720, 688)
+    root = Gtk.Overlay()
+    root.set_child(water.Wallpaper(wall))
+    win.set_child(root)
+
+    col = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
+    root.add_overlay(col)
+    title = Gtk.Label(label="Settings", xalign=0)
+    title.add_css_class("title")
+    title.set_margin_top(12)
+    title.set_margin_bottom(10)
+    title.set_margin_start(16)
+    col.append(title)
+    # the selected tab's vial: clear water, the wallpaper showing through it
+    # under a light tint (TITAN_WATER_TINT, 0.35), bent in its outline
+    nav = water.NavSlider(TABS, tint=float(os.environ.get("TITAN_WATER_TINT", "0.35")))
+    nav.set_backdrop(wall, win)
+    nav.set_margin_start(16)
+    nav.set_margin_end(16)
+    col.append(nav)
+
+    stack = Gtk.Stack()
+    sliders, checks, radios = [], [], []
+    for i, (slds, (rlabel, ropts, rsel), chks) in enumerate(PANELS):
+        page = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=12)
+        page.set_margin_start(16)
+        page.set_margin_end(16)
+        page.set_margin_bottom(18)
+        p = water.panel((6, 18, 8, 18))
+        for label, v in slds:
+            sl = water.WaterSlider(label, v)
+            sl.set_backdrop(wall, win)
+            sliders.append(sl)
+            p.inner.append(sl)
+        page.append(p)
+        p = water.panel((12, 18, 10, 18))
+        rd = water.WaterRadio(rlabel, ropts, rsel)
+        rd.set_backdrop(wall, win)
+        radios.append(rd)
+        p.inner.append(rd)
+        page.append(p)
+        p = water.panel((8, 18, 8, 18))
+        for label, hint, on in chks:
+            ck = water.WaterCheck(label, hint, on)
+            checks.append(ck)
+            p.inner.append(ck)
+        page.append(p)
+        stack.add_named(water.water_scroll(page), str(i))
+    stack.set_vexpand(True)
+    stack.set_margin_top(12)
+    col.append(stack)
+    # the content changes as the pill lands: showing a page the first time
+    # builds it (~200 ms here), which would freeze the pill at the start
+    nav.connect("changed", lambda n, i: GLib.timeout_add(
+        260, lambda: stack.set_visible_child_name(str(nav.index)) or False))
+
+    # the phone's tilt leans the beads and their light (the sensor only while active)
+    slosh = water.Slosh()
+    for w in sliders + radios:
+        slosh.attach(w)
+    win.connect("notify::is-active",
+                lambda w, p: slosh.start() if w.is_active() else slosh.stop())
+    win.connect("close-request", lambda w: slosh.stop() or False)
+
+    keys = Gtk.EventControllerKey()
+    keys.set_propagation_phase(Gtk.PropagationPhase.CAPTURE)
+
+    def on_key(ctl, keyval, code, state):
+        if (Gdk.keyval_name(keyval) or "") in ("Escape", "XF86Back"):
+            win.close()
+            return True
+        return False
+    keys.connect("key-pressed", on_key)
+    win.add_controller(keys)
+
+    script = ()
+    if os.environ.get("TITAN_WATER_SCRIPT"):
+        def scroll_end():
+            adj = stack.get_visible_child().scroller.get_vadjustment()
+            adj.set_value(adj.get_upper() - adj.get_page_size())
+            return True
+        def drag(sl, a, b, hold):
+            # a finger on the slider at a (0..1 of its width), swept to b in
+            # 150 ms, held, let go: the thumb lags, pulled into a teardrop
+            W, y = sl.get_width(), sl.LABEL + 24
+            sl.on_begin(None, a * W, y)
+            for n in range(1, 4):
+                GLib.timeout_add(50 * n, lambda n=n: sl.on_update(None, (b - a) * W * n / 3, 0)
+                                 or False)
+            GLib.timeout_add(150 + int(hold * 1000), lambda: sl.on_end(None, 0, 0) or False)
+            return True
+        def grip_bar():
+            # a finger on the scroll bar, dragged up 30 px, let go
+            bar = stack.get_visible_child().bar
+            x, y, w, h = bar.bar_rect()
+            if bar.grip(x + w / 2, y + h / 2):
+                GLib.timeout_add(120, lambda: bar.drag(-30) or False)
+                GLib.timeout_add(700, lambda: bar.release() or False)
+            return True
+        script = ((1.0, lambda: nav.select(1, 900.0) or True),       # a throw to Sound
+                  (2.0, lambda: sliders[2].fling(220.0) or True),    # Headphones flicked up
+                  (2.6, lambda: checks[3].toggle() or True),         # Key clicks on
+                  (3.2, lambda: radios[1].select(2) or True),        # Bluetooth
+                  (3.9, scroll_end),
+                  (4.6, lambda: drag(sliders[3], 0.3, 0.85, 0.5)),   # Speaker dragged up
+                  (5.6, grip_bar))                                   # the scroll bar gripped
+    water.debug(win, root, script)
+    # maximize once mapped (see titan-droplets4)
+    win.set_default_size(720, 688)
+    win.connect("map", lambda w: GLib.idle_add(lambda: w.maximize() or False))
+    win.present()
+
+
+def main():
+    water.use_big_cores()           # GTK's main thread renders: on the A73s
+    app = Gtk.Application(application_id="org.titanpocket.controls4")
+    app.connect("activate", build)
+    return app.run([])
+
+
+if __name__ == "__main__":
+    sys.exit(main())

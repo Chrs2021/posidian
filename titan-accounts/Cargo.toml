@@ -1,0 +1,25 @@
+[package]
+name = "titan-accounts"
+version = "0.1.0"
+edition = "2024"
+description = "Accounts for the Titan Pocket's Mail, Calendar and Notes and Contacts (Google, iCloud, Fastmail, IMAP, POP3, CalDAV, CardDAV), a Settings app on titan-ui"
+license = "GPL-2.0-or-later"
+publish = false
+
+[[bin]]
+name = "titan-accounts"
+path = "src/main.rs"
+
+[dependencies]
+gtk = { package = "gtk4", version = "0.9", features = ["v4_8"] }
+libc = "0.2"
+titan-ui = { path = "../titan-ui" }
+titan-account = { path = "../titan-account" }
+titan-mail = { path = "../titan-mail" }
+titan-contacts = { path = "../titan-contacts" }
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 4
+strip = true

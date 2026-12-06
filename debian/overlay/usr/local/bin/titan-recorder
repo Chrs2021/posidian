@@ -1,0 +1,465 @@
+#!/usr/bin/python3
+"""
+titan-recorder: Voice recorder for the Titan Pocket (GTK 4, titan_ui4).
+
+Records the main (bottom) microphone into AAC (.m4a, 48 kHz mono, 96 kbit/s)
+on the microSD card: /media/sdcard/Recordings, which the Mac sees as
+Recordings when the card is lent as a USB drive. Plays them back and deletes
+them.
+
+- The microphone: titan-mic (the codec's uplink path) and ALSA device 1,
+  read by arecord (read/write access) and handed to GStreamer: appsrc →
+  audioconvert → voaacenc → mp4mux → file. While recording it is a hidden
+  fragmented MP4 (.<name>.part, one fragment a second: playable however it
+  ends); on stop it is remuxed, without re-encoding, into an ordinary .m4a
+  with its index and duration. A .part left by a crash or a flat battery is
+  remuxed the next time the app starts.
+- While the card is lent to a computer (titan-usb-storage), recording is
+  off: the phone doesn't have it.
+- The level strip shows the last few seconds' peaks.
+- Keys: Space or Enter starts and stops, Esc closes.
+"""
+import math
+import os
+import struct
+import subprocess
+import sys
+import threading
+import time
+
+import titan_ui4 as ui
+import titan_water4 as water
+import gi  # noqa: E402
+
+gi.require_version("Gst", "1.0")
+from gi.repository import Gdk, GLib, Gst, Gtk  # noqa: E402
+
+CARD = "/media/sdcard"
+DIR = CARD + "/Recordings"
+MIC = "/usr/local/bin/titan-mic"
+# the capture device titan-mic routes: MultiMedia1 on 4.14, UL1 on Linux 6.12
+CAPTURE = "hw:0,2" if os.path.exists("/proc/asound/titanpocket") else "hw:0,1"
+RATE = 48000
+CHUNK = 960                     # frames per read: 20 ms
+GAIN_DB = 30                    # the codec's PGA
+BITRATE = 96000
+STRIP_S = 6.0                   # seconds shown in the level strip
+RED = (1.0, 0.42, 0.48)
+
+CSS = """
+.timer { font-size: 54px; font-weight: bold; font-family: "IBM Plex Mono", monospace; }
+.hint { font-size: 16px; color: rgba(255, 255, 255, 0.78); }
+.name { font-size: 19px; }
+.meta { font-size: 15px; color: rgba(255, 255, 255, 0.78); font-family: monospace; }
+"""
+RED_HEX = "#FF5A6E"
+
+
+def fmt_dur(s):
+    s = max(0, int(s))
+    return "%d:%02d:%02d" % (s // 3600, s % 3600 // 60, s % 60) if s >= 3600 else "%d:%02d" % (s // 60, s % 60)
+
+
+def mp4_duration(path):
+    """The duration from an MP4's mvhd box (seconds), or None."""
+    try:
+        with open(path, "rb") as f:
+            data = f.read(1 << 20)          # the reserved moov sits at the start
+    except OSError:
+        return None
+    i = data.find(b"mvhd")
+    if i < 4:
+        return None
+    ver = data[i + 4]
+    try:
+        if ver == 1:
+            scale, dur = struct.unpack(">IQ", data[i + 24:i + 36])
+        else:
+            scale, dur = struct.unpack(">II", data[i + 16:i + 24])
+    except struct.error:
+        return None
+    return dur / scale if scale else None
+
+
+def part_path(path):
+    return os.path.join(os.path.dirname(path), "." + os.path.basename(path) + ".part")
+
+
+def finish(path):
+    """Remux the fragmented .part into an ordinary MP4 (no re-encoding) and
+    remove it. False (the .part kept) when that fails."""
+    part = part_path(path)
+    if not os.path.exists(part):
+        return False
+    tmp = os.path.join(os.path.dirname(path), "." + os.path.basename(path) + ".tmp")
+    pipe = Gst.parse_launch("filesrc name=src ! qtdemux ! aacparse ! mp4mux ! filesink name=sink")
+    pipe.get_by_name("src").set_property("location", part)
+    pipe.get_by_name("sink").set_property("location", tmp)
+    pipe.set_state(Gst.State.PLAYING)
+    msg = pipe.get_bus().timed_pop_filtered(120 * Gst.SECOND,
+                                            Gst.MessageType.EOS | Gst.MessageType.ERROR)
+    pipe.set_state(Gst.State.NULL)
+    if msg is None or msg.type != Gst.MessageType.EOS or not os.path.getsize(tmp):
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        # no audio at all (stopped within a moment of starting): nothing to keep
+        if os.path.getsize(part) < 4096:
+            os.unlink(part)
+            return None
+        return False
+    os.replace(tmp, path)
+    os.unlink(part)
+    return True
+
+
+def recover():
+    """Finish what a crash left; the number of recordings saved."""
+    n = 0
+    try:
+        names = os.listdir(DIR)
+    except OSError:
+        return 0
+    for name in names:
+        if name.startswith(".") and name.endswith(".part"):
+            if finish(os.path.join(DIR, name[1:-5])):
+                n += 1
+    return n
+
+
+class Recorder:
+    """arecord → GStreamer AAC/MP4; peaks for the strip."""
+
+    def __init__(self, on_peak):
+        self.on_peak = on_peak
+        self.proc = None
+        self.pipe = None
+        self.thread = None
+        self.path = None
+        self.frames = 0
+        self.error = None
+
+    def start(self, path):
+        self.error = None
+        subprocess.run([MIC, "on", "main", str(GAIN_DB)], check=True)
+        self.path = path
+        self.frames = 0
+        self.pipe = Gst.parse_launch(
+            "appsrc name=src format=time is-live=true do-timestamp=false "
+            "caps=audio/x-raw,format=S16LE,layout=interleaved,rate=%d,channels=1 "
+            "! audioconvert ! voaacenc bitrate=%d ! aacparse "
+            "! mp4mux fragment-duration=1000 ! filesink name=sink" % (RATE, BITRATE))
+        self.pipe.get_by_name("sink").set_property("location", part_path(path))
+        self.src = self.pipe.get_by_name("src")
+        self.pipe.set_state(Gst.State.PLAYING)
+        self.proc = subprocess.Popen(
+            ["arecord", "-q", "-D", CAPTURE, "-t", "raw", "-f", "S16_LE", "-r", str(RATE),
+             "-c", "2", "--buffer-time=200000", "--period-time=20000"],
+            stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+        self.thread = threading.Thread(target=self._pump, daemon=True)
+        self.thread.start()
+
+    def _pump(self):
+        """Left channel (the main mic) → mono buffers with timestamps."""
+        need = CHUNK * 4
+        while True:
+            data = self.proc.stdout.read(need)
+            if not data:
+                break
+            n = len(data) // 4
+            st = struct.unpack("<%dh" % (2 * n), data[:n * 4])
+            left = st[0::2]
+            peak = max(abs(v) for v in left) if left else 0
+            buf = Gst.Buffer.new_wrapped(struct.pack("<%dh" % n, *left))
+            buf.pts = self.frames * Gst.SECOND // RATE
+            buf.duration = n * Gst.SECOND // RATE
+            self.frames += n
+            if self.src.emit("push-buffer", buf) != Gst.FlowReturn.OK:
+                self.error = "The encoder stopped"
+                break
+            GLib.idle_add(self.on_peak, peak / 32768.0)
+
+    def seconds(self):
+        return self.frames / RATE
+
+    def stop(self):
+        """Stop and finish the file (EOS → the muxer writes its index)."""
+        if self.proc:
+            self.proc.terminate()
+            try:
+                self.proc.wait(timeout=2)
+            except subprocess.TimeoutExpired:
+                self.proc.kill()
+        if self.thread:
+            self.thread.join(timeout=2)
+        if self.pipe:
+            self.src.emit("end-of-stream")
+            bus = self.pipe.get_bus()
+            bus.timed_pop_filtered(5 * Gst.SECOND, Gst.MessageType.EOS | Gst.MessageType.ERROR)
+            self.pipe.set_state(Gst.State.NULL)
+        subprocess.run([MIC, "off"])
+        self.proc = self.pipe = self.thread = None
+        return finish(self.path)
+
+
+class RecorderApp(ui.AppWindow):
+    def __init__(self, app):
+        super().__init__(app, "Recorder", "Voice recordings on the SD card")
+        ui.add_css(self.get_display(), CSS)
+        self.connect("close-request", self.on_quit)
+
+        self.rec = Recorder(self.on_peak)
+        self.recording = False
+        self.peaks = []
+        self.player = None
+        self.playing = None
+        self.play_buttons = {}
+
+        panel = water.panel((12, 18, 12, 14))
+        line = Gtk.Box(spacing=16)
+        # the record button: a red droplet (a square in it while recording)
+        self.btn = water.Droplet(ui.ICONS["record"], size=108, radius=46, icon_size=34,
+                                 stroke=2.6, tint=0.85, accent=RED_HEX, dyed=True)
+        self.btn.set_valign(Gtk.Align.CENTER)
+        self.btn.connect("clicked", lambda b: self.toggle())
+        line.append(self.btn)
+        right = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=4)
+        right.set_hexpand(True)
+        self.timer = ui.label("0:00", "timer")
+        right.append(self.timer)
+        self.strip = Gtk.DrawingArea()
+        self.strip.set_content_height(64)
+        self.strip.set_draw_func(self.draw_strip)
+        right.append(self.strip)
+        self.status = ui.label("", "hint", wrap=True)
+        right.append(self.status)
+        line.append(right)
+        panel.inner.append(line)
+        self.body.append(panel)
+
+        page = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
+        page.set_margin_bottom(16)
+        lp = water.panel((4, 18, 4, 18))
+        self.listbox = Gtk.ListBox(selection_mode=Gtk.SelectionMode.NONE)
+        lp.inner.append(self.listbox)
+        page.append(lp)
+        self.body.append(ui.scroll(page))
+
+        keys = Gtk.EventControllerKey()
+        keys.connect("key-pressed", self.on_key)
+        self.add_controller(keys)
+        if self.card_ok():
+            n = recover()
+            if n:
+                self.status.set_text("Recovered %d unfinished recording%s" % (n, "" if n == 1 else "s"))
+        self.refresh_list()
+        self.update_state()
+        GLib.timeout_add(100, self.tick)
+        GLib.timeout_add_seconds(2, self.update_state)
+
+    # ---- state ----
+
+    def card_ok(self):
+        return os.path.ismount(CARD)
+
+    def update_state(self):
+        if self.recording:
+            return True
+        if not self.card_ok():
+            self.status.set_text("The SD card is lent to a computer (USB drive): "
+                                 "no recording until it comes back")
+            self.btn.set_sensitive(False)
+        else:
+            self.btn.set_sensitive(True)
+            if not self.status.get_text() or self.status.get_text().startswith("The SD card"):
+                self.status.set_text("Tap to record from the bottom microphone")
+                self.refresh_list()
+        return True
+
+    def tick(self):
+        if self.recording:
+            self.timer.set_text(fmt_dur(self.rec.seconds()))
+            if self.rec.error:
+                self.stop(self.rec.error)
+        return True
+
+    # ---- recording ----
+
+    def toggle(self):
+        if self.recording:
+            self.stop()
+        else:
+            self.start()
+
+    def start(self):
+        if not self.card_ok():
+            return
+        self.stop_playing()
+        os.makedirs(DIR, exist_ok=True)
+        path = os.path.join(DIR, time.strftime("Recording_%Y-%m-%d_%H-%M-%S.m4a"))
+        try:
+            self.rec.start(path)
+        except (subprocess.CalledProcessError, OSError, GLib.Error) as e:
+            self.status.set_text("Could not start: %s" % e)
+            return
+        self.recording = True
+        self.peaks = []
+        self.status.set_text("Recording to Recordings/" + os.path.basename(path))
+        self.header.set_subtitle("Recording…")
+        self.btn.set_icon(ui.ICONS["stop"], 30, 2.6)
+
+    def stop(self, why=None):
+        if not self.recording:
+            return
+        self.recording = False
+        secs = self.rec.seconds()
+        ok = self.rec.stop()
+        self.header.set_subtitle("Voice recordings on the SD card")
+        if ok is None:
+            why = "Too short: nothing recorded"
+        elif not ok:
+            why = "Could not finish the file; kept as Recordings/.%s.part" % os.path.basename(self.rec.path)
+        self.status.set_text(why or "Saved: %s" % fmt_dur(secs))
+        self.btn.set_icon(ui.ICONS["record"], 34, 2.6)
+        self.refresh_list()
+
+    def on_peak(self, p):
+        self.peaks.append(p)
+        keep = int(STRIP_S * RATE / CHUNK)
+        if len(self.peaks) > keep:
+            del self.peaks[:len(self.peaks) - keep]
+        self.strip.queue_draw()
+        return False
+
+    # ---- the list ----
+
+    def refresh_list(self):
+        while self.listbox.get_first_child():
+            self.listbox.remove(self.listbox.get_first_child())
+        self.play_buttons = {}
+        try:
+            names = sorted((n for n in os.listdir(DIR)
+                            if n.lower().endswith((".m4a", ".wav", ".mp3", ".ogg", ".opus"))
+                            and not n.startswith(".")), reverse=True)
+        except OSError:
+            names = []
+        if not names:
+            self.listbox.append(ui.label("No recordings yet" if self.card_ok() else "", "hint"))
+        for n in names:
+            self.listbox.append(self.make_row(os.path.join(DIR, n)))
+
+    def make_row(self, path):
+        row = Gtk.Box(spacing=8, margin_top=4, margin_bottom=4)
+        texts = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, valign=Gtk.Align.CENTER)
+        texts.set_hexpand(True)
+        name = os.path.basename(path)
+        title = name
+        if name.startswith("Recording_") and len(name) >= 29:
+            d, t = name[10:20], name[21:29].replace("-", ":")
+            title = "%s  %s" % (d, t[:5])
+        texts.append(ui.label(title, "name", ellipsize=True))
+        try:
+            size = os.path.getsize(path)
+        except OSError:
+            size = 0
+        dur = mp4_duration(path) if path.endswith(".m4a") else None
+        texts.append(ui.label("%s  ·  %.1f MB" % (fmt_dur(dur) if dur else "—", size / 1e6),
+                              "meta"))
+        row.append(texts)
+        play = ui.GlassButton(icon=ui.ICONS["play"], height=50)
+        play.connect("clicked", lambda b: self.play(path))
+        self.play_buttons[path] = play
+        row.append(play)
+        delete = ui.GlassButton(icon=ui.ICONS["trash"], height=50)
+        delete.connect("clicked", lambda b: self.delete(path))
+        row.append(delete)
+        return row
+
+    # ---- playback ----
+
+    def play(self, path):
+        if self.recording:
+            return
+        if self.playing == path:
+            self.stop_playing()
+            return
+        self.stop_playing()
+        self.player = Gst.ElementFactory.make("playbin", None)
+        self.player.set_property("uri", Gst.filename_to_uri(path))
+        sink = Gst.ElementFactory.make("pulsesink", None)
+        if sink:
+            self.player.set_property("audio-sink", sink)
+        bus = self.player.get_bus()
+        bus.add_signal_watch()
+        bus.connect("message::eos", lambda *a: self.stop_playing())
+        bus.connect("message::error", lambda *a: self.stop_playing())
+        self.player.set_state(Gst.State.PLAYING)
+        self.playing = path
+        btn = self.play_buttons.get(path)
+        if btn:
+            btn.set_icon(ui.ICONS["stop"])
+            btn.set_kind("lit")
+
+    def stop_playing(self):
+        if self.player:
+            self.player.set_state(Gst.State.NULL)
+            self.player.get_bus().remove_signal_watch()
+            self.player = None
+        btn = self.play_buttons.get(self.playing)
+        if btn:
+            btn.set_icon(ui.ICONS["play"])
+            btn.set_kind("")
+        self.playing = None
+        return False
+
+    def delete(self, path):
+        def really():
+            if self.playing == path:
+                self.stop_playing()
+            try:
+                os.unlink(path)
+            except OSError as e:
+                self.status.set_text("Could not delete: %s" % e.strerror)
+            self.refresh_list()
+        self.confirm("Delete this recording?", os.path.basename(path), "Delete", really)
+
+    # ---- drawing ----
+
+    def draw_strip(self, area, cr, W, H):
+        mid = H / 2
+        cr.set_source_rgba(1, 1, 1, 0.08)
+        cr.rectangle(0, mid - 0.5, W, 1)
+        cr.fill()
+        n = int(STRIP_S * RATE / CHUNK)
+        step = W / n
+        x0 = W - len(self.peaks) * step
+        for i, p in enumerate(self.peaks):
+            # dB scale: -60 dBFS at the line, 0 dBFS at the edge
+            db = 20 * math.log10(max(p, 1e-6))
+            h = max(1.0, (min(0.0, db) + 60) / 60 * (H / 2 - 2))
+            clip = p > 0.98
+            cr.set_source_rgba(*(RED if clip else (0.75, 0.92, 1.0)), 0.9)
+            cr.rectangle(x0 + i * step, mid - h, max(1.0, step - 1), 2 * h)
+            cr.fill()
+        return False
+
+    # ---- keys and quitting ----
+
+    def on_key(self, ctl, keyval, code, state):
+        if keyval in (Gdk.KEY_space, Gdk.KEY_Return, Gdk.KEY_KP_Enter):
+            if self.btn.get_sensitive():
+                self.toggle()
+            return True
+        return False
+
+    def on_quit(self, *a):
+        if self.recording:
+            self.stop()
+        self.stop_playing()
+        return False
+
+
+if __name__ == "__main__":
+    Gst.init(None)
+    sys.exit(ui.run("org.titanpocket.recorder", RecorderApp, lock="titan-recorder"))

@@ -1,0 +1,20 @@
+linux-dmabuf: offer version 5, not 6, with feedback
+
+From version 6 the feedback leaves out main_device (Smithay sends it only to version 5 and
+below). GTK 4.18 (Debian 13) binds the global at whatever version the compositor offers, then
+expects main_device before the tranches: linux_dmabuf_tranche_done() appends to the tranche list
+that only main_device creates, so every GTK 4.18 client crashed (SIGSEGV) while opening the
+display, on titan-comp's DRM backend (the nested one offers version 3, without feedback).
+Version 5 always sends main_device; GTK 4.8 and 4.18 both read it. (2026-11-28)
+
+--- a/src/wayland/dmabuf/mod.rs
++++ b/src/wayland/dmabuf/mod.rs
+@@ -713,7 +713,7 @@
+             );
+ 
+         let formats = Arc::new(formats);
+-        let version = if default_feedback.is_some() { 6 } else { 3 };
++        let version = if default_feedback.is_some() { 5 } else { 3 };
+ 
+         let known_default_feedbacks = Arc::new(Mutex::new(Vec::new()));
+         let default_feedback = default_feedback.map(|f| Arc::new(Mutex::new(f.clone())));

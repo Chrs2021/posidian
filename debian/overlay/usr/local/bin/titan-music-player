@@ -1,0 +1,96 @@
+#!/bin/sh
+# The player behind titan-music: Chromium as the unprivileged "browser" user (see
+# titan-chromium), with a profile of its own, running MusicKit JS from titan-music's page on
+# 127.0.0.1. Apple Music's streams are Widevine-encrypted; the CDM is the one in
+# /usr/lib/chromium/WidevineCdm (docs/desktop.md, "Music").
+#
+#   titan-music-player URL            no window: Chromium on its headless Ozone platform has no
+#                                     display but plays audio (--headless has no audio output)
+#   titan-music-player --visible URL  a window, to sign in with an Apple ID (the same profile,
+#                                     so the player finds the sign-in)
+#   titan-music-player --stop
+#
+# A profile can't be open twice (a second start hands its URL to the first), so each mode
+# stops the other first.
+#
+# In the session user's own session (not root; docs/desktop.md, "The session user") Chromium
+# runs as that user, with its runtime directory and PipeWire, and a profile in its home.
+set -e
+U=browser
+if [ "$(id -u)" != 0 ]; then
+	U=$(id -un)
+elif ! id -u "$U" >/dev/null 2>&1; then
+	echo "titan-music-player: user $U missing (see docs/desktop.md)" >&2
+	exit 1
+fi
+uid=$(id -u "$U")
+home=$(getent passwd "$U" | cut -d: -f6)
+prof=$home/.titan/music
+
+stop() {
+	pkill -u "$U" -f -- "--user-data-dir=$prof( |$)" 2>/dev/null || true
+	for _ in $(seq 20); do
+		pgrep -u "$U" -f -- "--user-data-dir=$prof( |$)" >/dev/null || return 0
+		sleep 0.3
+	done
+	pkill -9 -u "$U" -f -- "--user-data-dir=$prof( |$)" 2>/dev/null || true
+}
+
+visible=
+case "$1" in
+--stop) stop; exit 0 ;;
+--visible) visible=1; shift ;;
+*) visible= ;;
+esac
+url=${1:?usage: titan-music-player [--visible] URL | --stop}
+stop
+
+# the profile, and the hint that points Chromium at the Widevine CDM: the image's, or a copy
+# in /var/lib/widevine (kept across image updates; the image doesn't carry the CDM)
+cdm=/usr/lib/chromium/WidevineCdm
+[ -d "$cdm" ] || cdm=/var/lib/widevine/WidevineCdm
+install -d "$home/.titan" "$prof" "$prof/WidevineCdm"
+echo "{\"Path\":\"$cdm\"}" >"$prof/WidevineCdm/latest-component-updated-widevine-cdm"
+[ "$(id -u)" = 0 ] && chown -R "$U:$U" "$home/.titan"
+
+if [ -n "$visible" ]; then
+	# titan-chromium sets up the window (Wayland, theme, audio); GPU compositing off, as
+	# Chromium's window is drawn with garbage on titan-comp otherwise
+	exec titan-chromium --user-data-dir="$prof" --no-first-run --disable-gpu-compositing --app="$url"
+fi
+
+flags="--ozone-platform=headless --user-data-dir=$prof --no-first-run --no-default-browser-check
+	--password-store=basic --autoplay-policy=no-user-gesture-required
+	--disable-background-timer-throttling --disable-renderer-backgrounding
+	--disable-backgrounding-occluded-windows"
+# the sound is the Music app's, not "Chromium": libpulse (in Chromium's audio process) puts
+# PULSE_PROP_OVERRIDE over the name Chromium gives itself, so PipeWire, the Sound app and the
+# Bluetooth sink see "Music"
+props='application.name="Music" application.icon_name="titan-music" media.role="music"'
+if [ "$(id -u)" != 0 ]; then
+	cd /
+	PULSE_PROP_OVERRIDE=$props exec chromium $flags --app="$url"
+fi
+
+: "${XDG_RUNTIME_DIR:=/run/user/0}"
+# audio: the session's PipeWire-Pulse socket, bind-mounted for the browser user the way
+# titan-chromium does it (an ACL on $XDG_RUNTIME_DIR/pulse doesn't last); remounted only when
+# pipewire-pulse has made a new socket, so a Chromium already playing keeps its mount
+pulse=/run/titan-browser-pulse
+src=$XDG_RUNTIME_DIR/pulse/native
+if [ -S "$src" ]; then
+	install -d -m 750 -o root -g "$U" "$pulse"
+	if [ "$(stat -c %i "$src")" != "$(stat -c %i "$pulse/native" 2>/dev/null)" ]; then
+		while findmnt -rn "$pulse/native" >/dev/null 2>&1; do umount "$pulse/native"; done
+		[ -e "$pulse/native" ] || : >"$pulse/native"
+		mount --bind "$src" "$pulse/native"
+	fi
+fi
+rt=/run/user/$uid
+install -d -m 700 -o "$U" -g "$U" "$rt"
+cd /
+exec runuser -u "$U" -- env -i \
+	HOME="$home" USER="$U" LOGNAME="$U" PATH=/usr/bin:/bin \
+	LANG="${LANG:-C.UTF-8}" XDG_RUNTIME_DIR="$rt" \
+	PULSE_SERVER="unix:$pulse/native" PULSE_PROP_OVERRIDE="$props" \
+	chromium $flags --app="$url"

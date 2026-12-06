@@ -1,0 +1,47 @@
+# The Titan Pocket desktop: Weston on tty1 at boot, as root (our Weston uses
+# the direct launcher: no libseat/seat manager, so it needs root and a VT).
+#
+# PAMName gives it a real logind session on seat0, which brings up
+# XDG_RUNTIME_DIR=/run/user/0 and root's user manager (PipeWire). If Weston
+# keeps failing, the auto-login root shell on tty1 starts instead (OnFailure),
+# so the phone never boots to a dead screen. Stop it for a console:
+#   systemctl stop titan-desktop && systemctl start getty@tty1
+[Unit]
+Description=Titan Pocket desktop (Weston on tty1)
+After=systemd-user-sessions.service systemd-logind.service titan-keymap.service
+After=getty@tty1.service
+Conflicts=getty@tty1.service
+OnFailure=getty@tty1.service
+StartLimitIntervalSec=60
+StartLimitBurst=4
+
+[Service]
+Type=simple
+User=root
+PAMName=titan-desktop
+TTYPath=/dev/tty1
+TTYReset=yes
+TTYVHangup=yes
+TTYVTDisallocate=yes
+StandardInput=tty-fail
+StandardOutput=journal
+StandardError=journal
+UtmpIdentifier=tty1
+UtmpMode=user
+EnvironmentFile=-/etc/default/locale
+# wait for the KMS display device and the GPU render node: on 4.14 the
+# mtkfb_kms and panfrost modules (platform-mtkfb-kms-card,
+# platform-13040000.mali-render), on 6.12 mediatek-drm and panfrost (built
+# in; platform-mediatek-drm.N.auto-card, whose N varies, and
+# platform-13040000.gpu-render)
+ExecStartPre=/bin/sh -c 'for i in $(seq 100); do ls /dev/dri/by-path/platform-mtkfb-kms-card /dev/dri/by-path/platform-mediatek-drm.*-card 2>/dev/null | grep -q . && ls /dev/dri/by-path/platform-13040000.*-render 2>/dev/null | grep -q . && exit 0; sleep 0.1; done; echo "display or GPU device missing" >&2; exit 1'
+# always wayland-1: titan-call-watch starts the dialer there, and a restart racing a socket
+# another compositor (a titan-comp test) still held moved Weston to wayland-2 once. A symlink
+# left as a stopgap would make the bind fail: removed first.
+ExecStartPre=-/bin/sh -c 'find /run/user/0 -maxdepth 1 -type l -name "wayland-*" -delete'
+ExecStart=/usr/bin/weston --socket=wayland-1
+Restart=always
+RestartSec=2
+
+[Install]
+WantedBy=multi-user.target

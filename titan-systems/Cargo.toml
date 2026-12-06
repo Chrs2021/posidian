@@ -1,0 +1,19 @@
+[package]
+name = "titan-systems"
+version = "0.1.0"
+edition = "2024"
+description = "Other systems, on the Settings page: Android's settings (Waydroid) and the settings of any other system that plugs in"
+license = "GPL-2.0-or-later"
+publish = false
+
+[dependencies]
+gtk = { package = "gtk4", version = "0.9", features = ["v4_8"] }
+serde_json = "1"
+titan-ui = { path = "../titan-ui" }
+libc = "0.2"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 4
+strip = true

@@ -1,0 +1,17 @@
+text-input: keep a zero-width cursor rectangle
+
+A text cursor is a caret, zero pixels wide: GTK 4 sends its cursor rectangle with width 0, and
+the rectangle was dropped, so an input method's popup never learned where the cursor is. Keep
+any rectangle with a height, at least a pixel wide.
+
+--- a/src/wayland/text_input/text_input_handle.rs
++++ b/src/wayland/text_input/text_input_handle.rs
+@@ -289,7 +289,7 @@
+             }
+             zwp_text_input_v3::Request::SetCursorRectangle { x, y, width, height } => {
+                 pending_state.cursor_rectangle =
+-                    (width > 0 && height > 0).then(|| Rectangle::new((x, y).into(), (width, height).into()));
++                    (width >= 0 && height > 0).then(|| Rectangle::new((x, y).into(), (width.max(1), height).into()));
+             }
+             zwp_text_input_v3::Request::Commit => {
+                 let mut new_state = mem::take(pending_state);

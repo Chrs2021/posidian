@@ -1,0 +1,65 @@
+#!/bin/sh
+# titan-awdl [CHANNEL] [OWL ARGS...]: AWDL (Apple Wireless Direct Link), for
+# AirDrop (titan-airdrop). Wi-Fi leaves the access point while it
+# runs: the radio sniffs and injects on the AWDL channel (149 at 80 MHz by
+# default; 6 or 44 also work) through the driver's monitor interface
+# radiotap0, which carries wlan0's MAC address (the address the radio ACKs).
+# AWDL itself, `titan-airdrop owl` (OWL ported to Rust, in titan-airdrop's
+# awdl/), then provides awdl0, an IPv6 interface for AirDrop. Ctrl-C or its end
+# puts Wi-Fi back (the trap sends it SIGTERM). Wi-Fi is put back only as it was: wpa_supplicant restarted only if
+# it was running, the connection checked only if there was one.
+#
+# OWL's options pass through as OWL ARGS: -S intersect|static (channel
+# sequence, intersect by default), -R/-T receive and transmit path delays in
+# us, -G the unicast guard in TU, -v more log. OWL=PROGRAM runs another
+# OWL-compatible program instead (the C one: OWL=/root/owl/build/daemon/owl
+# OWLSUB=).
+OWL=${OWL:-/usr/local/bin/titan-airdrop}
+OWLSUB=${OWLSUB-owl}
+CH=${1:-149}
+[ $# -gt 0 ] && shift
+case $CH in
+	149|44) WIDTH=80 ;;
+	6) WIDTH=20 ;;
+	*) echo "titan-awdl: channel must be 6, 44 or 149" >&2; exit 2 ;;
+esac
+[ -x "$OWL" ] || { echo "titan-awdl: no OWL at $OWL" >&2; exit 1; }
+
+WPA=0; systemctl -q is-active wpa_supplicant@wlan0 && WPA=1
+LINK=0; iw dev wlan0 link 2>/dev/null | grep -q Connected && LINK=1
+
+restore() {
+	trap - EXIT INT TERM
+	sysctl -q -w net.ipv6.conf.wlan0.disable_ipv6=0
+	titan-wlan-cmd MONITOR 0 "$CH" "$WIDTH" 0 >/dev/null
+	[ $WPA = 1 ] || { echo "titan-awdl: Wi-Fi left off, as it was" >&2; return; }
+	systemctl start wpa_supplicant@wlan0
+	[ $LINK = 1 ] || return
+	# once (after a run with a peer) the firmware stayed out of normal mode
+	# and scans found nothing; powering Wi-Fi off and on brings it back
+	for i in $(seq 20); do
+		iw dev wlan0 link | grep -q Connected && { echo "titan-awdl: Wi-Fi back" >&2; return; }
+		sleep 1
+	done
+	echo "titan-awdl: no connection, restarting Wi-Fi" >&2
+	systemctl stop wpa_supplicant@wlan0
+	echo 0 > /dev/wmtWifi
+	sleep 2
+	systemctl restart titan-wifi
+	systemctl start wpa_supplicant@wlan0
+}
+trap restore EXIT
+trap 'kill -TERM $OWLPID 2>/dev/null; wait $OWLPID; exit 130' INT TERM
+
+systemctl stop wpa_supplicant@wlan0
+# awdl0 gets wlan0's MAC, so both would have the same IPv6 link-local
+# address and mDNS (OpenDrop's zeroconf) binds to wlan0 instead of awdl0
+sysctl -q -w net.ipv6.conf.wlan0.disable_ipv6=1
+sleep 1
+titan-wlan-cmd MONITOR 1 "$CH" "$WIDTH" 0 || exit 1
+for i in $(seq 20); do [ -e /sys/class/net/radiotap0 ] && break; sleep 0.2; done
+ip link set radiotap0 up
+# -N: radiotap0 is already in monitor mode (OWL would use nl80211 for it)
+"$OWL" $OWLSUB -i radiotap0 -N -c "$CH" -h awdl0 "$@" &
+OWLPID=$!
+wait $OWLPID

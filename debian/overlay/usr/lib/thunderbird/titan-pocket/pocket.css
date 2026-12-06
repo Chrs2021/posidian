@@ -1,0 +1,74 @@
+/* Thunderbird on the Titan Pocket (titan-pocket.cfg registers it as a user
+ * sheet, so each part is scoped to its document). docs/desktop.md, "Mail". */
+
+@-moz-document url("about:3pane") {
+  /* one pane at a time, filling the tab (body[data-pocket] set by the cfg) */
+  body[data-pocket] {
+    grid-template: "pocket" 1fr / 1fr !important;
+  }
+  body[data-pocket] :is(#folderPaneSplitter, #messagePaneSplitter) {
+    display: none !important;
+  }
+  body[data-pocket] :is(#folderPane, #threadPane, #messagePane) {
+    grid-area: pocket !important;
+    min-inline-size: 0 !important;
+    min-block-size: 0 !important;
+  }
+  body[data-pocket="folders"] :is(#threadPane, #messagePane),
+  body[data-pocket="threads"] :is(#folderPane, #messagePane),
+  body[data-pocket="message"] :is(#folderPane, #threadPane) {
+    display: none !important;
+  }
+  body[data-pocket="folders"] #folderPane,
+  body[data-pocket="message"] #messagePane {
+    display: flex !important;
+  }
+
+  /* back: a round glass button bottom left, where a thumb is */
+  #titanPocketBack {
+    position: fixed;
+    z-index: 100;
+    inset-block-end: 14px;
+    inset-inline-start: 14px;
+    inline-size: 48px;
+    block-size: 48px;
+    margin: 0;
+    padding: 0 0 5px;
+    border-radius: 24px;
+    border: 1px solid rgba(255, 255, 255, 0.28);
+    background: rgba(14, 24, 56, 0.72);
+    color: #FFD24A;
+    font-size: 32px;
+    line-height: 1;
+    box-shadow: 0 4px 14px rgba(0, 0, 0, 0.45);
+  }
+  body[data-pocket="folders"] #titanPocketBack {
+    display: none;
+  }
+
+  /* the Titan accent for the selection */
+  :root {
+    --selected-item-color: #FFD24A !important;
+    --selected-item-text-color: #14181F !important;
+  }
+}
+
+@-moz-document url("chrome://messenger/content/messenger.xhtml") {
+  /* no room for the spaces column or the status bar; the spaces stay in the
+   * toolbar's pinned button */
+  #spacesToolbar,
+  #status-bar {
+    display: none !important;
+  }
+  /* the account hub (first start, new accounts): the whole window, scrolling */
+  dialog.account-hub-dialog {
+    inline-size: 100vw !important;
+    max-inline-size: 100vw !important;
+    min-block-size: 0 !important;
+    block-size: 100vh !important;
+    max-block-size: 100vh !important;
+    margin: 0 !important;
+    border-radius: 0 !important;
+    overflow: auto !important;
+  }
+}

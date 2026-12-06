@@ -1,0 +1,19 @@
+# The first boot of a system image on a phone that ran the classic root: the phone's data comes
+# over from that root (/sysroot) before anything uses it (titan-migrate; docs/mainline.md, "Image
+# mode"). Once: it leaves /var/lib/titan-migrated.
+[Unit]
+Description=Bring the phone's data over from the classic root
+DefaultDependencies=no
+After=local-fs.target
+Before=sysinit.target ssh.service bluetooth.service
+ConditionPathExists=/sysroot/titan/current
+ConditionPathExists=!/var/lib/titan-migrated
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/titan-migrate
+RemainAfterExit=yes
+TimeoutStartSec=20min
+
+[Install]
+WantedBy=sysinit.target

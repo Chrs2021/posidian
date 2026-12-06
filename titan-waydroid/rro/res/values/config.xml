@@ -1,0 +1,8 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- TelephonyManager isVoiceCapable, isSmsCapable and isDataCapable: Android's RIL treats a
+     device with none of them as Wi-Fi only and leaves the radio alone -->
+<resources>
+    <bool name="config_voice_capable">true</bool>
+    <bool name="config_sms_capable">true</bool>
+    <bool name="config_mobile_data_capable">true</bool>
+</resources>

@@ -1,0 +1,101 @@
+#!/bin/busybox sh
+# Titan Pocket initramfs.
+# Sets up the console, keyboard symbols and the USB gadget (serial ttyGS0 +
+# NCM network), then switch_roots into the Debian root on the partition
+# labelled "titanroot". Pressing Enter at the prompt, or any failure, drops
+# to the bring-up rescue environment instead (telnetd/udhcpd on 172.16.42.1,
+# shells on tty1 and ttyGS0).
+
+/bin/busybox --install -s /bin
+export PATH=/bin
+
+mount -t proc proc /proc
+mount -t sysfs sysfs /sys
+mount -t devtmpfs devtmpfs /dev 2>/dev/null || mdev -s
+mkdir -p /dev/pts && mount -t devpts devpts /dev/pts
+mount -t configfs configfs /sys/kernel/config
+mount -t debugfs debugfs /sys/kernel/debug 2>/dev/null
+mount -t tmpfs tmpfs /tmp
+
+# Keep kernel chatter off the console (still in dmesg / over USB)
+dmesg -n 1
+# Keycap symbols on the Alt (AltGr) layer
+/bin/titan-keymap /dev/tty1 || echo "keymap: failed" > /dev/kmsg
+exec >/dev/tty1 2>&1 </dev/tty1
+echo
+echo "=== Titan Pocket bring-up: $(uname -r) ==="
+
+setup_gadget() {
+	g=/sys/kernel/config/usb_gadget/g1
+	mkdir -p $g || return 1
+	echo 0x1d6b > $g/idVendor	# Linux Foundation
+	echo 0x0104 > $g/idProduct	# Multifunction composite gadget
+	mkdir -p $g/strings/0x409
+	echo "titanpocket" > $g/strings/0x409/serialnumber
+	echo "Unihertz" > $g/strings/0x409/manufacturer
+	echo "Titan Pocket bring-up" > $g/strings/0x409/product
+	mkdir -p $g/configs/c.1/strings/0x409
+	echo "acm+ncm" > $g/configs/c.1/strings/0x409/configuration
+	mkdir -p $g/functions/acm.usb0 $g/functions/ncm.usb0
+	ln -s $g/functions/acm.usb0 $g/configs/c.1/
+	ln -s $g/functions/ncm.usb0 $g/configs/c.1/
+	udc=$(ls /sys/class/udc | head -n1)
+	[ -n "$udc" ] || { echo "no UDC found"; return 1; }
+	echo "$udc" > $g/UDC && echo "USB gadget bound to $udc"
+}
+
+find_root() {
+	findfs LABEL=titanroot 2>/dev/null && return
+	for u in /sys/class/block/*/uevent; do
+		grep -q '^PARTNAME=linux$' "$u" &&
+			{ echo "/dev/$(sed -n 's/^DEVNAME=//p' "$u")"; return; }
+	done
+	return 1
+}
+
+# Mount the Debian root and hand over to its init; returns only on failure.
+boot_root() {
+	dev=$(find_root) || { echo "no titanroot partition"; return 1; }
+	echo "Root: $dev. Press Enter within 3 s for the rescue shell..."
+	read -t 3 _ && return 1
+	fsck.ext4 -p "$dev"
+	[ $? -lt 4 ] || { echo "fsck failed on $dev"; return 1; }
+	mkdir -p /newroot
+	mount -t ext4 -o rw,noatime "$dev" /newroot || return 1
+	# Debian's /sbin/init is an absolute symlink: -e would resolve it against
+	# the initramfs, so accept the link itself (switch_root resolves it)
+	if [ ! -e /newroot/sbin/init ] && [ ! -L /newroot/sbin/init ]; then
+		echo "$dev has no /sbin/init"
+		umount /newroot
+		return 1
+	fi
+	echo "Switching to $dev"
+	umount /sys/kernel/debug /sys/kernel/config /dev/pts /tmp 2>/dev/null
+	mount --move /dev /newroot/dev
+	mount --move /proc /newroot/proc
+	mount --move /sys /newroot/sys
+	exec switch_root /newroot /sbin/init
+}
+
+# The USB gadget stays up across switch_root; Debian configures usb0 itself
+setup_gadget
+/bin/status
+boot_root
+
+# ---- rescue / bring-up environment ----
+echo "Rescue shell. Services: telnet 172.16.42.1, serial ttyGS0."
+ifconfig usb0 172.16.42.1 netmask 255.255.255.0 up 2>/dev/null &&
+	telnetd -l /bin/sh && udhcpd /etc/udhcpd.conf
+(while true; do getty -n -l /bin/sh 115200 ttyGS0; sleep 1; done) &
+
+# Persist the boot log where it can be fetched over USB later
+dmesg > /tmp/dmesg.txt
+
+echo
+echo "Shell on tty1 (hardware keyboard). 'status' reprints this summary."
+while true; do
+	# getty opens tty1 as the controlling terminal (Ctrl-C, job control);
+	# cttyhack would pick the bootloader's trailing console=ttyS0 instead
+	setsid getty -n -l /bin/sh 38400 tty1
+	sleep 1
+done

@@ -1,0 +1,8 @@
+# The session's user (the titan group; docs/desktop.md, "The session user"): the screen's
+# backlight, the torch and the notification LED, the FM radio, the IR blaster and NFC (lirc is the video group's, which the user is in)
+SUBSYSTEM=="backlight", ACTION=="add", RUN+="/bin/chgrp titan /sys%p/brightness", RUN+="/bin/chmod g+w /sys%p/brightness"
+SUBSYSTEM=="leds", ACTION=="add", KERNEL=="white:flash|yellow:flash|mt6370_pmu_led*|vibrator|lcd-backlight", RUN+="/bin/sh -c 'cd /sys%p && for a in brightness trigger activate duration state flash_brightness flash_timeout flash_strobe; do [ -e $$a ] && chgrp titan $$a && chmod g+w $$a; done; true'"
+KERNEL=="fm|irtx|st21nfc", GROUP="titan", MODE="0660"
+# libcamera's software ISP allocates its buffers from udmabuf (Debian gives it to kvm): the
+# camera devices' group
+KERNEL=="udmabuf", GROUP="video", MODE="0660"

@@ -1,0 +1,21 @@
+[package]
+name = "titan-bluetooth"
+version = "0.1.0"
+edition = "2024"
+description = "Bluetooth for the Titan Pocket: pairing, scanning, visibility (BlueZ over D-Bus), on titan-ui"
+license = "GPL-2.0-or-later"
+publish = false
+
+[[bin]]
+name = "titan-bluetooth"
+path = "src/main.rs"
+
+[dependencies]
+gtk = { package = "gtk4", version = "0.9", features = ["v4_8"] }
+titan-ui = { path = "../titan-ui" }
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 4
+strip = true

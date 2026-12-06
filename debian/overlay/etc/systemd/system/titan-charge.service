@@ -1,0 +1,14 @@
+[Unit]
+Description=Battery and charging: log (/var/log/titan-charge), charge limit, indicator LED
+After=local-fs.target
+
+[Service]
+# shared state (/var/lib/titan-*): writable by the titan group too (docs/desktop.md, "The session user")
+UMask=0002
+ExecStart=/usr/local/bin/titan-charge
+Restart=always
+RestartSec=10
+Nice=10
+
+[Install]
+WantedBy=multi-user.target

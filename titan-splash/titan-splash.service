@@ -1,0 +1,23 @@
+# The boot splash: pOSidian's logo on the framebuffer from early boot until the desktop takes the
+# screen, the water in it moving (titan-splash: the logo, and the console under it in graphics
+# mode so the kernel's and systemd's lines aren't drawn over it). It stops by itself when the
+# compositor takes the console (titan-comp and Weston turn the console's keyboard off), after
+# 90 s at most, or when stopped; the last frame stays until the compositor's first, and the
+# compositor gives the console back in text mode when it stops. Not part of the boot's chain:
+# if it fails, or its pictures are missing, the boot goes on with the console as before.
+[Unit]
+Description=pOSidian boot splash
+DefaultDependencies=no
+Before=sysinit.target titan-comp.service titan-desktop.service
+Conflicts=shutdown.target
+Before=shutdown.target
+ConditionPathExists=/dev/fb0
+ConditionPathExists=/usr/local/share/titan/splash.png
+
+[Service]
+Type=simple
+ExecStart=/usr/local/bin/titan-splash
+TimeoutStopSec=2
+
+[Install]
+WantedBy=sysinit.target

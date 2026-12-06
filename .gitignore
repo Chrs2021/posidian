@@ -1,0 +1,12 @@
+target*/
+/build/
+__pycache__/
+*.pyc
+.DS_Store
+third_party/dl/
+third_party/e2fsprogs/
+debian/authorized_keys
+CLAUDE.md
+AGENTS.md
+/out/
+/backups/

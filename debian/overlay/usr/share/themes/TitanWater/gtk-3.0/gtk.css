@@ -1,0 +1,642 @@
+/*
+ * TitanWater: the Titan Pocket's GTK 3 theme (docs/desktop.md, "Apps").
+ *
+ * The Home screen's design for every GTK 3 app: the Aurora wallpaper behind
+ * each window, and controls made of water. A water control is a clear body,
+ * brighter toward its edge (inset glow), with a bright 1 px rim, a shine up
+ * left, a caustic down right and a soft shadow. Pressed, a dimple forms in
+ * the middle. Our Python apps also get the moving membrane from titan_ui.py;
+ * this file is everything plain CSS can do, so C apps (pocket-muse) look the
+ * same at rest.
+ *
+ * Built on Adwaita dark (from GTK's resources): what isn't restyled here
+ * keeps Adwaita's metrics and icons. Every rule also names its :backdrop
+ * twin (a window without focus), or Adwaita's backdrop look would win.
+ */
+@import url("resource:///org/gtk/libgtk/theme/Adwaita/gtk-contained-dark.css");
+
+/* ---- palette ---- */
+@define-color titan_text #FFFFFF;
+@define-color titan_dim rgba(255, 255, 255, 0.78);
+@define-color titan_accent #FFD24A;
+@define-color titan_danger #FF6B7A;
+@define-color titan_ok #7BE07B;
+@define-color titan_ink #141821;
+@define-color titan_rim rgba(255, 255, 255, 0.62);
+@define-color titan_edge rgba(255, 255, 255, 0.36);
+
+/* Adwaita's named colours, so widgets we don't touch fit in */
+@define-color theme_fg_color #FFFFFF;
+@define-color theme_text_color #FFFFFF;
+@define-color theme_bg_color #1B2C66;
+@define-color theme_base_color rgba(255, 255, 255, 0.06);
+@define-color theme_selected_bg_color rgba(255, 255, 255, 0.85);
+@define-color theme_selected_fg_color #141821;
+@define-color insensitive_fg_color rgba(255, 255, 255, 0.45);
+@define-color borders rgba(255, 255, 255, 0.30);
+
+* {
+	font-family: "Atkinson Hyperlegible", sans-serif;
+	-gtk-outline-radius: 14px;
+	outline-color: rgba(255, 255, 255, 0.55);
+}
+
+/* ---- the wallpaper: Aurora, the design's CSS gradients ---- */
+window.background, window.background.csd, dialog.background,
+messagedialog.background,
+window.background:backdrop,
+window.background.csd:backdrop,
+dialog.background:backdrop,
+messagedialog.background:backdrop {
+	background-color: #10204A;
+	background-image:
+		radial-gradient(ellipse 120% 80% at 10% 0%, #2BD9C3, rgba(43, 217, 195, 0) 55%),
+		radial-gradient(ellipse 90% 70% at 100% 20%, #7B5CFF, rgba(123, 92, 255, 0) 60%),
+		radial-gradient(ellipse 110% 90% at 60% 100%, #FF6FA8, rgba(255, 111, 168, 0) 60%),
+		linear-gradient(160deg, #10204A, #1B3F8F 50%, #23125C);
+	color: @titan_text;
+}
+
+label,
+label:backdrop {
+	color: @titan_text;
+	text-shadow: 0 1px 2px rgba(0, 0, 0, 0.40);
+}
+label:disabled,
+label:disabled:backdrop { color: rgba(255, 255, 255, 0.45); text-shadow: none; }
+label selection,
+label selection:backdrop { background-color: rgba(255, 255, 255, 0.85); color: @titan_ink; }
+
+/* ---- water: buttons ---- */
+button,
+button.text-button,
+button.image-button,
+combobox button.combo,
+spinbutton button,
+stackswitcher button,
+button:backdrop,
+button.text-button:backdrop,
+button.image-button:backdrop,
+combobox button.combo:backdrop,
+spinbutton button:backdrop,
+stackswitcher button:backdrop {
+	min-height: 44px;
+	padding: 0 16px;
+	border-radius: 22px;
+	border: 1px solid @titan_rim;
+	color: @titan_text;
+	text-shadow: 0 1px 2px rgba(0, 0, 0, 0.45);
+	-gtk-icon-shadow: 0 1px 2px rgba(0, 0, 0, 0.45);
+	background-color: rgba(255, 255, 255, 0.04);
+	/* shine up left, caustic down right */
+	background-image:
+		radial-gradient(ellipse 30% 34% at 22% 22%, rgba(255, 255, 255, 0.80), rgba(255, 255, 255, 0)),
+		radial-gradient(ellipse 30% 34% at 80% 80%, rgba(255, 255, 255, 0.32), rgba(255, 255, 255, 0));
+	/* the body brightens toward the edge; the water's shadow */
+	box-shadow:
+		inset 0 0 14px rgba(255, 255, 255, 0.30),
+		inset 0 0 3px rgba(255, 255, 255, 0.22),
+		0 8px 12px rgba(0, 0, 0, 0.26);
+	transition: background-image 120ms ease-out, box-shadow 120ms ease-out;
+}
+button:hover,
+button:hover:backdrop {
+	background-color: rgba(255, 255, 255, 0.08);
+}
+/* pushed down: a dimple with a bright ring, the shine flattened */
+button:active,
+button:checked,
+button:active:backdrop,
+button:checked:backdrop {
+	background-color: rgba(255, 255, 255, 0.05);
+	background-image:
+		radial-gradient(ellipse 22% 24% at 26% 26%, rgba(255, 255, 255, 0.55), rgba(255, 255, 255, 0)),
+		radial-gradient(ellipse closest-side at 50% 50%, rgba(0, 0, 0, 0.24), rgba(0, 0, 0, 0.06) 50%,
+				rgba(255, 255, 255, 0.16) 72%, rgba(255, 255, 255, 0));
+	box-shadow:
+		inset 0 0 18px rgba(255, 255, 255, 0.34),
+		inset 0 0 3px rgba(255, 255, 255, 0.25),
+		0 4px 8px rgba(0, 0, 0, 0.22);
+}
+/* a toggle that is on: lit water, dark text (the design's "on" tiles) */
+button:checked,
+button:checked:backdrop {
+	color: @titan_ink;
+	text-shadow: none;
+	-gtk-icon-shadow: none;
+	background-color: rgba(255, 255, 255, 0.86);
+	background-image:
+		radial-gradient(ellipse 30% 34% at 22% 22%, #FFFFFF, rgba(255, 255, 255, 0)),
+		linear-gradient(180deg, rgba(255, 255, 255, 0.0), rgba(220, 228, 245, 0.5));
+	border-color: rgba(255, 255, 255, 0.95);
+}
+button:disabled,
+button:disabled:backdrop {
+	color: rgba(255, 255, 255, 0.40);
+	text-shadow: none;
+	background-image: none;
+	background-color: rgba(255, 255, 255, 0.03);
+	border-color: rgba(255, 255, 255, 0.25);
+	box-shadow: inset 0 0 10px rgba(255, 255, 255, 0.10);
+}
+button label,
+button label:backdrop { color: inherit; text-shadow: inherit; }
+button.flat,
+button.flat:backdrop {
+	border-color: transparent;
+	background-color: transparent;
+	background-image: none;
+	box-shadow: none;
+}
+button.flat:hover, button.flat:active,
+button.flat:hover:backdrop,
+button.flat:active:backdrop {
+	border-color: @titan_rim;
+	background-color: rgba(255, 255, 255, 0.10);
+}
+button.circular,
+button.circular:backdrop { border-radius: 9999px; padding: 0; min-width: 44px; }
+button.suggested-action,
+button.suggested-action:backdrop {
+	color: @titan_ink;
+	text-shadow: none;
+	background-color: rgba(255, 210, 74, 0.92);
+	border-color: rgba(255, 236, 170, 0.95);
+}
+button.destructive-action,
+button.destructive-action:backdrop {
+	background-color: rgba(255, 90, 110, 0.55);
+	border-color: rgba(255, 190, 200, 0.85);
+}
+
+/* ---- the design's app frame (titan_ui.header) ---- */
+.titan-header,
+.titan-header:backdrop {
+	min-height: 60px;
+	padding: 0 8px;
+	margin: 0 0 4px;
+	border-radius: 30px;
+	border: 1px solid rgba(255, 255, 255, 0.40);
+	background-color: transparent;
+	background-image: linear-gradient(180deg, rgba(255, 255, 255, 0.20),
+					  rgba(255, 255, 255, 0.096) 55%, rgba(20, 26, 40, 0.20));
+	box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.65), 0 10px 30px rgba(0, 0, 0, 0.35);
+}
+.titan-header button,
+.titan-header button:backdrop {
+	min-height: 46px;
+	min-width: 46px;
+	padding: 0 16px;
+	border-radius: 23px;
+	border-color: rgba(255, 255, 255, 0.45);
+	box-shadow: inset 0 0 10px rgba(255, 255, 255, 0.26), inset 0 1px 0 rgba(255, 255, 255, 0.5);
+}
+.titan-header button.titan-back,
+.titan-header button.titan-back:backdrop { padding: 0; }
+.titan-header .titan-title,
+.titan-header .titan-title:backdrop { font-size: 21px; font-weight: bold; }
+.titan-header .titan-subtitle,
+.titan-header .titan-subtitle:backdrop { font-size: 13px; color: @titan_dim; }
+
+/* the design's segmented control (Photos: All, Camera, With QR): a glass
+ * pill; the chosen segment lit */
+.titan-segmented,
+.titan-segmented:backdrop {
+	padding: 5px;
+	border-radius: 30px;
+	border: 1px solid rgba(255, 255, 255, 0.40);
+	background-color: rgba(20, 26, 40, 0.35);
+	background-image: linear-gradient(180deg, rgba(255, 255, 255, 0.20),
+					  rgba(255, 255, 255, 0.096) 55%, rgba(20, 26, 40, 0.20));
+	box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.65), 0 10px 30px rgba(0, 0, 0, 0.35);
+}
+.titan-segmented button,
+.titan-segmented button:backdrop {
+	min-height: 46px;
+	padding: 0 22px;
+	border-radius: 23px;
+	border-color: transparent;
+	background-color: transparent;
+	background-image: none;
+	box-shadow: none;
+	font-weight: bold;
+}
+.titan-segmented button:checked,
+.titan-segmented button.active,
+.titan-segmented button:checked:backdrop,
+.titan-segmented button.active:backdrop {
+	color: @titan_ink;
+	text-shadow: none;
+	background-color: transparent;
+	background-image: linear-gradient(180deg, #FFFFFF, rgba(255, 255, 255, 0.78));
+	box-shadow: inset 0 1px 0 #FFFFFF, 0 2px 6px rgba(0, 0, 0, 0.25);
+}
+
+/* a group of controls: a pool of water */
+.titan-card, .panel, list, listbox, .view, iconview, flowbox, textview text,
+.titan-card:backdrop,
+.panel:backdrop,
+list:backdrop,
+listbox:backdrop,
+.view:backdrop,
+iconview:backdrop,
+flowbox:backdrop,
+textview text:backdrop {
+	background-color: rgba(255, 255, 255, 0.05);
+}
+.titan-card, .panel, list,
+.titan-card:backdrop,
+.panel:backdrop,
+list:backdrop {
+	border-radius: 24px;
+	border: 1px solid @titan_edge;
+	box-shadow: inset 0 0 18px rgba(255, 255, 255, 0.16), inset 0 1px 0 rgba(255, 255, 255, 0.45);
+}
+.titan-card, .panel,
+.titan-card:backdrop,
+.panel:backdrop { padding: 10px 14px; }
+list, listbox,
+list:backdrop,
+listbox:backdrop { padding: 4px 0; }
+list row, listbox row,
+list row:backdrop,
+listbox row:backdrop {
+	color: @titan_text;
+	background-color: transparent;
+	border-bottom: 1px solid rgba(255, 255, 255, 0.12);
+}
+list row:last-child,
+list row:last-child:backdrop { border-bottom: none; }
+list row:hover,
+list row:hover:backdrop { background-color: rgba(255, 255, 255, 0.06); }
+list row:active,
+list row:active:backdrop { background-color: rgba(255, 255, 255, 0.12); }
+list row:selected, flowbox flowboxchild:selected, iconview:selected,
+list row:selected:backdrop,
+flowbox flowboxchild:selected:backdrop,
+iconview:selected:backdrop {
+	background-color: rgba(255, 255, 255, 0.85);
+	color: @titan_ink;
+}
+list row:selected label,
+list row:selected label:backdrop { color: @titan_ink; text-shadow: none; }
+.view, iconview, treeview.view,
+.view:backdrop,
+iconview:backdrop,
+treeview.view:backdrop { color: @titan_text; }
+treeview.view header button,
+treeview.view header button:backdrop {
+	min-height: 32px;
+	border-radius: 0;
+	box-shadow: none;
+	background-image: none;
+	border-width: 0 0 1px 0;
+}
+flowbox flowboxchild,
+flowbox flowboxchild:backdrop { border-radius: 16px; padding: 0; }
+
+/* ---- water fields ---- */
+entry, spinbutton:not(.vertical), textview,
+entry:backdrop,
+spinbutton:not(.vertical):backdrop,
+textview:backdrop {
+	min-height: 44px;
+	padding: 0 16px;
+	border-radius: 22px;
+	border: 1px solid rgba(255, 255, 255, 0.50);
+	color: @titan_text;
+	caret-color: @titan_accent;
+	background-color: rgba(10, 16, 34, 0.22);
+	background-image: none;
+	box-shadow: inset 0 2px 6px rgba(0, 0, 0, 0.25), inset 0 0 12px rgba(255, 255, 255, 0.14);
+}
+entry:focus, spinbutton:focus,
+entry:focus:backdrop,
+spinbutton:focus:backdrop {
+	border-color: rgba(255, 255, 255, 0.90);
+	box-shadow: inset 0 2px 6px rgba(0, 0, 0, 0.25), inset 0 0 14px rgba(255, 255, 255, 0.26),
+		    0 0 0 3px rgba(255, 255, 255, 0.16);
+}
+entry selection,
+entry selection:backdrop { background-color: rgba(255, 255, 255, 0.85); color: @titan_ink; }
+entry image,
+entry image:backdrop { color: @titan_dim; }
+entry placeholder, entry .dim-label,
+entry placeholder:backdrop,
+entry .dim-label:backdrop { color: rgba(255, 255, 255, 0.55); }
+spinbutton:not(.vertical) entry,
+spinbutton:not(.vertical) entry:backdrop { box-shadow: none; border: none; background: none; }
+spinbutton button,
+spinbutton button:backdrop { min-width: 40px; margin: 3px; }
+
+/* ---- sliders: a water channel, the level lit, a droplet to drag ---- */
+scale,
+scale:backdrop { padding: 12px 14px; }
+scale trough,
+scale trough:backdrop {
+	min-height: 10px;
+	border-radius: 9999px;
+	border: 1px solid rgba(255, 255, 255, 0.45);
+	background-color: rgba(10, 16, 34, 0.25);
+	background-image: none;
+	box-shadow: inset 0 1px 3px rgba(0, 0, 0, 0.30), inset 0 0 6px rgba(255, 255, 255, 0.12);
+}
+scale.vertical trough,
+scale.vertical trough:backdrop { min-width: 10px; }
+scale highlight,
+scale highlight:backdrop {
+	border-radius: 9999px;
+	border: none;
+	background-color: rgba(255, 255, 255, 0.82);
+	background-image: linear-gradient(180deg, #FFFFFF, rgba(220, 230, 250, 0.7));
+	box-shadow: 0 0 10px rgba(255, 255, 255, 0.35);
+}
+scale slider,
+scale slider:backdrop {
+	min-width: 34px;
+	min-height: 34px;
+	margin: -13px;
+	border-radius: 9999px;
+	border: 1px solid @titan_rim;
+	background-color: rgba(255, 255, 255, 0.10);
+	background-image:
+		radial-gradient(ellipse 34% 34% at 32% 28%, rgba(255, 255, 255, 0.95), rgba(255, 255, 255, 0)),
+		radial-gradient(ellipse 34% 34% at 72% 76%, rgba(255, 255, 255, 0.40), rgba(255, 255, 255, 0));
+	box-shadow: inset 0 0 8px rgba(255, 255, 255, 0.40), 0 6px 10px rgba(0, 0, 0, 0.30);
+}
+scale slider:active,
+scale slider:active:backdrop {
+	background-color: rgba(255, 255, 255, 0.18);
+	box-shadow: inset 0 0 12px rgba(255, 255, 255, 0.50), 0 3px 6px rgba(0, 0, 0, 0.30);
+}
+scale marks, scale value,
+scale marks:backdrop,
+scale value:backdrop { color: @titan_dim; }
+
+progressbar trough, levelbar trough,
+progressbar trough:backdrop,
+levelbar trough:backdrop {
+	min-height: 8px;
+	border-radius: 9999px;
+	border: 1px solid rgba(255, 255, 255, 0.40);
+	background-color: rgba(10, 16, 34, 0.25);
+	box-shadow: inset 0 1px 3px rgba(0, 0, 0, 0.30);
+}
+progressbar progress, levelbar block.filled,
+progressbar progress:backdrop,
+levelbar block.filled:backdrop {
+	min-height: 8px;
+	border-radius: 9999px;
+	border: none;
+	background-color: rgba(255, 255, 255, 0.85);
+	background-image: none;
+	box-shadow: 0 0 8px rgba(255, 255, 255, 0.35);
+}
+levelbar block.empty,
+levelbar block.empty:backdrop { background-color: transparent; border: none; }
+
+/* ---- switches: a water pill with a droplet that slides ---- */
+switch,
+switch:backdrop {
+	min-width: 64px;
+	min-height: 34px;
+	border-radius: 9999px;
+	border: 1px solid rgba(255, 255, 255, 0.50);
+	color: transparent;
+	background-color: rgba(10, 16, 34, 0.25);
+	background-image: none;
+	box-shadow: inset 0 1px 4px rgba(0, 0, 0, 0.30), inset 0 0 10px rgba(255, 255, 255, 0.12);
+	transition: background-color 160ms ease-out;
+}
+switch:checked,
+switch:checked:backdrop {
+	background-color: rgba(255, 255, 255, 0.80);
+	border-color: rgba(255, 255, 255, 0.95);
+}
+switch slider,
+switch slider:backdrop {
+	min-width: 32px;
+	min-height: 32px;
+	margin: 0;
+	border-radius: 9999px;
+	border: 1px solid @titan_rim;
+	background-color: rgba(255, 255, 255, 0.20);
+	background-image:
+		radial-gradient(ellipse 34% 34% at 32% 28%, #FFFFFF, rgba(255, 255, 255, 0)),
+		radial-gradient(ellipse 34% 34% at 72% 76%, rgba(255, 255, 255, 0.45), rgba(255, 255, 255, 0));
+	box-shadow: inset 0 0 8px rgba(255, 255, 255, 0.45), 0 4px 8px rgba(0, 0, 0, 0.30);
+}
+switch:checked slider,
+switch:checked slider:backdrop { background-color: rgba(120, 140, 190, 0.55); }
+
+/* ---- checks and radios: water beads ---- */
+check, radio,
+check:backdrop,
+radio:backdrop {
+	min-width: 26px;
+	min-height: 26px;
+	margin: 0 10px 0 0;
+	border: 1px solid @titan_rim;
+	color: @titan_ink;
+	background-color: rgba(255, 255, 255, 0.06);
+	background-image: radial-gradient(ellipse 34% 34% at 32% 28%, rgba(255, 255, 255, 0.85), rgba(255, 255, 255, 0));
+	box-shadow: inset 0 0 7px rgba(255, 255, 255, 0.35), 0 3px 6px rgba(0, 0, 0, 0.25);
+}
+check,
+check:backdrop { border-radius: 9px; }
+radio,
+radio:backdrop { border-radius: 9999px; }
+check:checked, radio:checked, check:indeterminate,
+checkbutton check:checked, radiobutton radio:checked, checkbutton.text-button check:checked,
+radiobutton.text-button radio:checked, modelbutton check:checked, modelbutton radio:checked,
+check:checked:backdrop,
+radio:checked:backdrop,
+check:indeterminate:backdrop,
+checkbutton check:checked:backdrop,
+radiobutton radio:checked:backdrop,
+checkbutton.text-button check:checked:backdrop,
+radiobutton.text-button radio:checked:backdrop,
+modelbutton check:checked:backdrop,
+modelbutton radio:checked:backdrop {
+	background-color: rgba(255, 255, 255, 0.90);
+	background-image: radial-gradient(ellipse 34% 34% at 32% 28%, #FFFFFF, rgba(255, 255, 255, 0));
+	border-color: #FFFFFF;
+	color: @titan_ink;
+	-gtk-icon-shadow: none;
+}
+
+/* ---- tabs: the design's nav slider (a water pill, the page lit) ---- */
+notebook,
+notebook:backdrop { background: none; border: none; }
+notebook > header,
+notebook > header:backdrop {
+	background: none;
+	border: none;
+	box-shadow: none;
+	padding: 6px 12px;
+}
+notebook > header > tabs,
+notebook > header > tabs:backdrop {
+	margin: 0;
+	padding: 5px;
+	border-radius: 30px;
+	border: 1px solid rgba(255, 255, 255, 0.40);
+	background-image: linear-gradient(180deg, rgba(255, 255, 255, 0.20),
+					  rgba(255, 255, 255, 0.096) 55%, rgba(20, 26, 40, 0.20));
+	box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.65), 0 8px 20px rgba(0, 0, 0, 0.28);
+}
+notebook > header > tabs > tab,
+notebook > header > tabs > tab:backdrop {
+	min-height: 40px;
+	padding: 0 18px;
+	border-radius: 22px;
+	border: none;
+	box-shadow: none;
+	color: @titan_text;
+	background: none;
+}
+notebook > header > tabs > tab label,
+notebook > header > tabs > tab label:backdrop { font-weight: bold; }
+notebook > header > tabs > tab:checked,
+notebook > header > tabs > tab:checked:backdrop {
+	color: @titan_ink;
+	background-image: linear-gradient(180deg, #FFFFFF, rgba(255, 255, 255, 0.78));
+	box-shadow: inset 0 1px 0 #FFFFFF, 0 2px 6px rgba(0, 0, 0, 0.25);
+}
+notebook > header > tabs > tab:checked label,
+notebook > header > tabs > tab:checked label:backdrop { color: @titan_ink; text-shadow: none; }
+notebook > stack:not(:only-child), notebook > stack,
+notebook > stack:not(:only-child):backdrop,
+notebook > stack:backdrop { background: none; }
+stack, scrolledwindow, viewport, .background > box,
+stack:backdrop,
+scrolledwindow:backdrop,
+viewport:backdrop,
+.background > box:backdrop { background: none; }
+stackswitcher button,
+stackswitcher button:backdrop { margin: 0 2px; }
+
+/* ---- scroll bars: a thin water capsule ---- */
+scrollbar,
+scrollbar:backdrop { background: none; border: none; }
+scrollbar slider,
+scrollbar slider:backdrop {
+	min-width: 8px;
+	min-height: 40px;
+	border-radius: 9999px;
+	border: 1px solid rgba(255, 255, 255, 0.55);
+	background-color: rgba(255, 255, 255, 0.35);
+	box-shadow: inset 0 0 4px rgba(255, 255, 255, 0.45);
+}
+scrollbar.horizontal slider,
+scrollbar.horizontal slider:backdrop { min-width: 40px; min-height: 8px; }
+scrollbar slider:hover, scrollbar slider:active,
+scrollbar slider:hover:backdrop,
+scrollbar slider:active:backdrop { background-color: rgba(255, 255, 255, 0.60); }
+scrolledwindow undershoot, scrolledwindow overshoot,
+scrolledwindow undershoot:backdrop,
+scrolledwindow overshoot:backdrop { background: none; box-shadow: none; }
+
+/* ---- floating: menus, popovers, tooltips (dark glass) ---- */
+popover, popover.background, menu, .menu, .context-menu, tooltip.background, tooltip,
+popover:backdrop,
+popover.background:backdrop,
+menu:backdrop,
+.menu:backdrop,
+.context-menu:backdrop,
+tooltip.background:backdrop,
+tooltip:backdrop {
+	color: @titan_text;
+	border-radius: 22px;
+	border: 1px solid rgba(255, 255, 255, 0.40);
+	background-color: rgba(18, 24, 48, 0.92);
+	background-image: linear-gradient(180deg, rgba(255, 255, 255, 0.12), rgba(255, 255, 255, 0.0));
+	box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.45), 0 12px 30px rgba(0, 0, 0, 0.45);
+}
+menu, .menu,
+menu:backdrop,
+.menu:backdrop { padding: 8px 0; border-radius: 18px; }
+menuitem,
+menuitem:backdrop { min-height: 40px; padding: 0 16px; color: @titan_text; }
+menuitem:hover,
+menuitem:hover:backdrop { background-color: rgba(255, 255, 255, 0.85); color: @titan_ink; }
+tooltip.background,
+tooltip.background:backdrop { border-radius: 14px; }
+tooltip label,
+tooltip label:backdrop { color: @titan_text; }
+
+separator,
+separator:backdrop { background-color: rgba(255, 255, 255, 0.18); min-width: 1px; min-height: 1px; }
+.dim-label,
+.dim-label:backdrop { color: @titan_dim; }
+infobar,
+infobar:backdrop { border-radius: 22px; }
+spinner,
+spinner:backdrop { color: @titan_text; }
+
+/* ---- GTK's own title bar (apps without titan_ui's header): dark glass ---- */
+headerbar, .titlebar:not(headerbar),
+headerbar:backdrop,
+.titlebar:not(headerbar):backdrop {
+	min-height: 40px;
+	padding: 0 8px;
+	border: none;
+	border-bottom: 1px solid rgba(255, 255, 255, 0.22);
+	border-radius: 0;
+	background-color: rgba(12, 16, 28, 0.35);
+	background-image: none;
+	box-shadow: none;
+	color: @titan_text;
+}
+headerbar .title,
+headerbar .title:backdrop { font-weight: bold; }
+headerbar button.titlebutton,
+headerbar button.titlebutton:backdrop {
+	min-height: 30px;
+	min-width: 30px;
+	padding: 0;
+	border-radius: 9999px;
+	box-shadow: inset 0 0 6px rgba(255, 255, 255, 0.25);
+}
+window.csd, window.csd decoration, decoration,
+window.csd:backdrop,
+window.csd decoration:backdrop,
+decoration:backdrop { border-radius: 0; box-shadow: none; border: none; }
+
+/* titan_ui's stand-in for the title bar: nothing */
+.titlebar.titan-no-titlebar,
+.titlebar.titan-no-titlebar:backdrop {
+	min-height: 0;
+	padding: 0;
+	border: none;
+	background: none;
+	box-shadow: none;
+}
+
+/* ---- named looks the apps use ---- */
+.titan-accent,
+.titan-accent:backdrop { color: @titan_accent; }
+.titan-danger, .danger, .error,
+.titan-danger:backdrop,
+.danger:backdrop,
+.error:backdrop { color: @titan_danger; }
+.titan-ok,
+.titan-ok:backdrop { color: @titan_ok; }
+.titan-dim,
+.titan-dim:backdrop { color: @titan_dim; }
+/* a status badge: a small water bead with text; .on lights it */
+.badge,
+.badge:backdrop {
+	padding: 2px 10px;
+	border-radius: 9px;
+	border: 1px solid rgba(255, 255, 255, 0.45);
+	color: @titan_dim;
+	background-color: rgba(255, 255, 255, 0.06);
+	box-shadow: inset 0 0 6px rgba(255, 255, 255, 0.18);
+}
+.badge.on,
+.badge.on:backdrop {
+	color: @titan_ink;
+	text-shadow: none;
+	background-color: rgba(255, 255, 255, 0.86);
+}

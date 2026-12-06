@@ -1,0 +1,12 @@
+[Unit]
+Description=Start the NFC security-key bridge when a passkey is asked for
+Documentation=file:/usr/local/share/doc/titan/nfc.md
+
+# titan-webauthn writes /run/titan-fido-nfc/wake when a site asks for a passkey; the bridge then
+# runs until 30 s after its last request (titan-nfc fido-bridge exits by itself)
+[Path]
+PathModified=/run/titan-fido-nfc/wake
+Unit=titan-fido-nfc.service
+
+[Install]
+WantedBy=multi-user.target

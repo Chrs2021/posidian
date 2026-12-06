@@ -1,0 +1,4 @@
+#!/bin/sh
+# Start Weston with its log in /tmp/weston.log (readable over SSH while it
+# runs, and after it exits). Extra arguments are passed on, e.g. --tty=2.
+exec weston --log=/tmp/weston.log "$@"

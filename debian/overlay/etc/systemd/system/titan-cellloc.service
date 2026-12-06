@@ -1,0 +1,11 @@
+[Unit]
+Description=Coarse position from the cells the modem hears (docs/modem.md, "Cell location")
+After=titan-modem.service ModemManager.service
+
+[Service]
+ExecStart=/usr/local/sbin/titan-cellloc watch 300
+Restart=always
+RestartSec=30
+
+[Install]
+WantedBy=multi-user.target

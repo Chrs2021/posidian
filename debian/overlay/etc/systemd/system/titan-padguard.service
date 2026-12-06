@@ -1,0 +1,10 @@
+[Unit]
+Description=Touchpad guard: re-baselines the keyboard touchpad's controller when it reports phantom touches
+
+[Service]
+ExecStart=/usr/local/sbin/titan-padguard
+Restart=always
+RestartSec=2
+
+[Install]
+WantedBy=multi-user.target

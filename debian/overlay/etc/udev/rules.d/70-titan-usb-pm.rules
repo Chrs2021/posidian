@@ -1,0 +1,6 @@
+# The USB controller (mtu3) may runtime-suspend: with the cable out it lets go of its clocks,
+# whose UNIVPLL parent otherwise keeps the SoC out of SODI3 (docs/mainline.md, "Screen-on idle
+# (SODI) and the screen off"). Upstream mtu3 forbids runtime PM at probe and suspends only with
+# wakeup enabled. Needs kernel #148 or later: there a partner (the cable, role "device") holds
+# the controller awake; without it the gadget suspended under a live link.
+ACTION=="add", SUBSYSTEM=="platform", KERNEL=="11201000.usb", ATTR{power/wakeup}="enabled", ATTR{power/control}="auto"

@@ -1,0 +1,3 @@
+# A modem crash: titan_modem's devcoredump, kept in /var/lib/titan-modem/crash (docs/modem.md,
+# "Crashes"). It can hold what the modem had in its debug areas: it stays on the phone.
+ACTION=="add", SUBSYSTEM=="devcoredump", RUN+="/bin/sh /usr/local/lib/titan-modem/save-core.sh %k"

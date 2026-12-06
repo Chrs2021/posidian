@@ -1,0 +1,27 @@
+[package]
+name = "titan-ims"
+version = "0.1.0"
+edition = "2021"
+description = "IMS client for voice over LTE: SIP, IPsec and media on the AP (docs/modem.md, \"IMS\")"
+license = "GPL-2.0-or-later"
+
+[[bin]]
+name = "titan-ims"
+path = "src/main.rs"
+
+[dependencies]
+titan-session = { path = "../titan-session" }
+# what differs between carriers (APNs, the home domain, XCAP servers), by the SIM
+titan-carrier = { path = "../titan-carrier" }
+
+[profile.release]
+opt-level = 3
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = true
+
+[features]
+# the voice changer (src/voicefx.rs, personal: posidian-voicefx); without it a pass-through
+# stand-in (src/voicefx_off.rs) and no voice command
+voicefx = []

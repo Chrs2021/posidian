@@ -1,0 +1,33 @@
+[package]
+name = "titan-auth"
+version = "0.1.0"
+edition = "2024"
+description = "The screen lock's PIN or password (titan-authd, root) and its client library and CLI"
+license = "GPL-2.0-or-later"
+publish = false
+
+[lib]
+name = "titan_auth"
+path = "src/lib.rs"
+
+[[bin]]
+name = "titan-authd"
+path = "src/bin/authd.rs"
+
+[[bin]]
+name = "titan-auth"
+path = "src/bin/auth.rs"
+
+[dependencies]
+titan-session = { path = "../titan-session" }
+libc = "0.2"
+pbkdf2 = { version = "0.12", default-features = false, features = ["hmac"] }
+hmac = "0.12"
+sha2 = "0.10"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 4
+panic = "abort"
+strip = true

@@ -1,0 +1,1118 @@
+#!/usr/bin/python3
+"""
+titan-maps: a map with the phone on it (GTK 4, titan_ui4).
+
+OpenStreetMap's raster tiles, edge to edge under the floating header; the
+GPS fix from gpsd (titan-gnss-open feeds it) as a dot, its accuracy as a
+circle, and where the phone points (titan_sensors.Heading, the compass's
+tilt-compensated heading, to true north once the declination is known) as
+a cone from the dot. Drag pans, pinch or +/- zoom, a double tap zooms in;
+the target button goes back to the fix and follows it.
+
+The GPS button switches the receiver (titan-location, as Location and
+Compass do; off by default: it drains the battery).
+
+Tiles (docs/desktop.md, "Maps"): only the ones on screen are fetched, two
+connections at most, with our own User-Agent, cached on disk in
+~/.cache/titan-maps for as long as the server says and at least 7 days,
+then revalidated (If-None-Match); a stale tile is shown meanwhile. Without
+a network the cache is the map; without a tile, a coarser one stretched.
+~/.config/titan-maps.json can set "tile_url", "user_agent" (add a contact)
+and "attribution".
+"""
+import collections
+import email.utils
+import http.client
+import json
+import math
+import os
+import socket
+import subprocess
+import sys
+import threading
+import time
+from urllib.parse import urlsplit
+
+import titan_ui4 as ui
+import titan_water4 as water
+import gi  # noqa: E402
+
+gi.require_version("Gsk", "4.0")
+gi.require_version("Graphene", "1.0")
+from gi.repository import Gdk, GLib, Gtk  # noqa: E402
+import cairo  # noqa: E402
+import titan_sensors  # noqa: E402
+
+TITAN_LOCATION = "/usr/local/bin/titan-location"
+GPSD = ("127.0.0.1", 2947)
+FIX = {0: "No data", 1: "Searching for satellites…", 2: "2D fix", 3: "3D fix"}
+# titan-cellloc's coarse position from the cell towers: shown while GPS has no fix (and the last
+# fix is missing, or far from it: the phone moved), as titan-gnss-open seeds its search
+CELLLOC = "/run/titan-cellloc.json"
+CELL_FRESH = 1800       # s: an older estimate isn't shown
+MOVED = 30000           # m
+POINTS = ("N", "NNE", "NE", "ENE", "E", "ESE", "SE", "SSE",
+          "S", "SSW", "SW", "WSW", "W", "WNW", "NW", "NNW")
+
+TILE = 256
+ZMIN, ZMAX = 2, 19
+EARTH = 40075016.686            # m, the equator: one world width
+CONF = os.path.expanduser("~/.config/titan-maps.json")
+DEFAULTS = {
+    "tile_url": "https://tile.openstreetmap.org/{z}/{x}/{y}.png",
+    "user_agent": "titan-maps/1.0 (Unihertz Titan Pocket; Debian 12 phone; disk cache)",
+    "attribution": "© OpenStreetMap contributors",
+}
+CACHE = os.path.expanduser("~/.cache/titan-maps/tiles")
+CACHE_MAX = 300 << 20           # bytes on disk; the oldest go first
+FRESH_MIN = 7 * 86400           # s: a tile is kept at least this long
+MEM_TILES = 160                 # decoded tiles kept (~256 KB each on the GPU)
+CONNECTIONS = 2                 # the OSM tile policy's limit
+# the view and the last fix, on the phone only (never in the repository)
+STATE = os.path.expanduser("~/.local/share/titan-maps/state.json")
+# the compass's: the declination where the last fix was
+DECL_FILE = os.path.expanduser("~/.local/share/titan-sensors/declination.json")
+STALE = 10.0                    # s without a fix: the dot greys
+
+BLUE = "#2A7DE1"
+GREY = "#8A94A6"
+LAND = "#F2EFE9"                # OSM's land colour: no tile yet
+
+CSS = """
+/* the header floats over a bright map: dark glass, so its text reads */
+.titan-header { background-image: linear-gradient(180deg, rgba(34, 44, 70, 0.88),
+                                  rgba(14, 20, 40, 0.84)); }
+.map-readout { background: rgba(14, 20, 40, 0.80); border-radius: 18px;
+               padding: 8px 16px; }
+.map-big { font-size: 22px; font-weight: bold; color: #FFFFFF; }
+.map-small { font-size: 15px; color: rgba(255, 255, 255, 0.80); }
+.map-warn { font-size: 15px; color: #FFD24A; }
+.map-credit { font-size: 12px; color: #222222; background: rgba(255, 255, 255, 0.72);
+              border-radius: 6px; padding: 1px 6px; }
+"""
+TARGET = ("M12 4.5a7.5 7.5 0 1 0 0 15a7.5 7.5 0 1 0 0-15zM12 1.5v4M12 18.5v4M1.5 12h4"
+          "M18.5 12h4M12 10a2 2 0 1 0 0 4a2 2 0 1 0 0-4z")
+
+
+def load_conf():
+    conf = dict(DEFAULTS)
+    try:
+        with open(CONF) as f:
+            conf.update({k: v for k, v in json.load(f).items() if k in DEFAULTS})
+    except (OSError, ValueError, AttributeError):
+        pass
+    return conf
+
+
+def save_json(path, data):
+    try:
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        fd = os.open(path + ".tmp", os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        with os.fdopen(fd, "w") as f:
+            json.dump(data, f)
+        os.replace(path + ".tmp", path)
+    except OSError:
+        pass
+
+
+def load_json(path):
+    try:
+        with open(path) as f:
+            return json.load(f)
+    except (OSError, ValueError):
+        return None
+
+
+def location_on():
+    try:
+        return subprocess.run([TITAN_LOCATION, "status"], capture_output=True,
+                              text=True, timeout=5).stdout.strip() == "on"
+    except (OSError, subprocess.TimeoutExpired):
+        return False
+
+
+# ---- Web Mercator: the world is 0..1 across and down ----
+
+def project(lat, lon):
+    s = math.sin(math.radians(max(-85.06, min(85.06, lat))))
+    return (lon + 180.0) / 360.0, 0.5 - math.log((1 + s) / (1 - s)) / (4 * math.pi)
+
+
+def cell_estimate():
+    """the cells' estimate if recent: (lat, lon, accuracy in m)"""
+    try:
+        with open(CELLLOC) as f:
+            d = json.load(f)
+        if time.time() - float(d.get("time", 0)) > CELL_FRESH:
+            return None
+        lat, lon = float(d["lat"]), float(d["lon"])
+        if lat == 0 and lon == 0:
+            return None
+        return lat, lon, float(d.get("accuracy") or 5000)
+    except (OSError, ValueError, KeyError, TypeError):
+        return None
+
+
+def distance(lat1, lon1, lat2, lon2):
+    """metres (haversine)"""
+    p1, p2 = math.radians(lat1), math.radians(lat2)
+    h = math.sin((p2 - p1) / 2) ** 2 + math.cos(p1) * math.cos(p2) * math.sin(math.radians(lon2 - lon1) / 2) ** 2
+    return 2 * 6371000 * math.asin(math.sqrt(h))
+
+
+def latitude(y):
+    return math.degrees(math.atan(math.sinh(math.pi * (1 - 2 * y))))
+
+
+def fmt_age(s):
+    if s < 90:
+        return "%d s" % s
+    if s < 5400:
+        return "%d min" % round(s / 60)
+    if s < 2 * 86400:
+        return "%d h" % round(s / 3600)
+    return "%d days" % round(s / 86400)
+
+
+# ---- tiles ----
+
+class TileStore:
+    """the map's tiles: decoded ones in memory, the rest from the disk
+    cache (one thread) or the tile server (CONNECTIONS threads). The view
+    says which it wants (want()); nothing else is fetched. Decoded tiles
+    come back on the main thread: on_tile()."""
+
+    def __init__(self, conf, on_tile):
+        self.conf = conf
+        self.on_tile = on_tile
+        u = urlsplit(conf["tile_url"])
+        self.https = u.scheme == "https"
+        self.host = u.netloc
+        self.mem = collections.OrderedDict()        # (z, x, y) -> Gdk.Texture
+        self.cv = threading.Condition()
+        self.wanted = []            # the view's, nearest the middle first
+        self.wanted_set = set()
+        self.coarse = []            # stand-ins for those: from the disk only
+        self.absent = set()         # not on the disk
+        self.busy = set()           # being read or fetched
+        self.net = []               # [(key, meta)] to fetch, meta: the stale copy's
+        self.gone = set()           # 404 and the like: not asked again
+        self.offline_until = 0.0    # no network: wait before trying again
+        self.refused_until = 0.0    # 403/429: the server says stop
+        threading.Thread(target=self.disk_worker, daemon=True).start()
+        for _ in range(CONNECTIONS):
+            threading.Thread(target=self.net_worker, daemon=True).start()
+
+    # -- the main thread's side --
+
+    def get(self, key):
+        tex = self.mem.get(key)
+        if tex is not None:
+            self.mem.move_to_end(key)
+        return tex
+
+    def peek(self, key):
+        return self.mem.get(key)
+
+    def want(self, keys, coarse=()):
+        """the tiles the view lacks, most wanted first (replaces the last
+        list: tiles scrolled past aren't fetched), and coarser ones to
+        stretch over the gaps meanwhile (read from the disk, never
+        fetched)"""
+        with self.cv:
+            self.wanted = [k for k in keys if k not in self.gone]
+            self.wanted_set = set(self.wanted)
+            self.coarse = [k for k in coarse if k not in self.absent]
+            self.cv.notify_all()
+
+    def status(self):
+        now = time.monotonic()
+        if now < self.refused_until:
+            return "The tile server refused: cached map only"
+        if now < self.offline_until:
+            return "Offline: cached map only"
+        return None
+
+    def deliver(self, key, tex):
+        with self.cv:
+            self.busy.discard(key)
+        if tex is not None:
+            self.mem[key] = tex
+            self.mem.move_to_end(key)
+            while len(self.mem) > MEM_TILES:
+                self.mem.popitem(last=False)
+            self.on_tile()
+        return False
+
+    # -- the workers --
+
+    def path(self, key):
+        z, x, y = key
+        return os.path.join(CACHE, str(z), str(x), "%d.png" % y)
+
+    def next_wanted(self):
+        """a wanted tile nobody's on, or a coarse one; None"""
+        for k in self.wanted:
+            if k not in self.busy and k not in self.mem:
+                self.busy.add(k)
+                return k, False
+        for k in self.coarse:
+            if k not in self.busy and k not in self.mem and k not in self.absent:
+                self.busy.add(k)
+                return k, True
+        return None
+
+    def disk_worker(self):
+        try:
+            os.setpriority(os.PRIO_PROCESS, threading.get_native_id(), 5)
+        except (OSError, AttributeError):
+            pass
+        self.prune()
+        while True:
+            with self.cv:
+                job = self.next_wanted()
+                while job is None:
+                    self.cv.wait()
+                    job = self.next_wanted()
+            key, coarse = job
+            path = self.path(key)
+            meta = load_json(path[:-4] + ".json") or {}
+            tex = None
+            try:
+                with open(path, "rb") as f:
+                    tex = self.decode(f.read())
+                if tex is None:
+                    os.unlink(path)
+            except OSError:
+                pass
+            if coarse:
+                if tex is None:
+                    with self.cv:
+                        self.absent.add(key)
+                GLib.idle_add(self.deliver, key, tex)
+                continue
+            if tex is None or meta.get("expires", 0) < time.time():
+                with self.cv:
+                    self.busy.add(key)
+                    self.net.append((key, meta if tex is not None else {}))
+                    self.cv.notify_all()
+                if tex is not None:
+                    GLib.idle_add(self.deliver_stale, key, tex)
+                continue
+            GLib.idle_add(self.deliver, key, tex)
+
+    def deliver_stale(self, key, tex):
+        """a stale tile on screen while it's revalidated (it stays busy)"""
+        self.mem[key] = tex
+        self.on_tile()
+        return False
+
+    def next_net(self):
+        now = time.monotonic()
+        if now < self.offline_until or now < self.refused_until:
+            return None, None
+        while self.net:
+            key, meta = self.net.pop(0)
+            if key in self.wanted_set or meta:
+                return key, meta
+            self.busy.discard(key)          # scrolled past: not fetched
+        return None, None
+
+    def net_worker(self):
+        conn = None
+        while True:
+            with self.cv:
+                key, meta = self.next_net()
+                while key is None:
+                    wait = max(self.offline_until, self.refused_until) - time.monotonic()
+                    self.cv.wait(wait if wait > 0 else None)
+                    key, meta = self.next_net()
+            if conn is None:
+                cls = http.client.HTTPSConnection if self.https else http.client.HTTPConnection
+                conn = cls(self.host, timeout=10)
+            try:
+                tex = self.fetch(conn, key, meta)
+            except (OSError, http.client.HTTPException):
+                conn.close()
+                conn = None
+                with self.cv:
+                    self.offline_until = time.monotonic() + 20
+                    self.net.append((key, meta))    # again when back
+                continue
+            GLib.idle_add(self.deliver, key, tex)
+
+    def fetch(self, conn, key, meta):
+        """one tile from the server; its texture (None: no change, or none)"""
+        z, x, y = key
+        url = urlsplit(self.conf["tile_url"].format(z=z, x=x, y=y))
+        headers = {"User-Agent": self.conf["user_agent"]}
+        if meta.get("etag"):
+            headers["If-None-Match"] = meta["etag"]
+        if meta.get("modified"):
+            headers["If-Modified-Since"] = meta["modified"]
+        conn.request("GET", url.path + ("?" + url.query if url.query else ""), headers=headers)
+        r = conn.getresponse()
+        data = r.read()
+        if r.status in (403, 429):
+            print("titan-maps: the tile server answered %d: %s" % (
+                r.status, data[:200].decode("utf-8", "replace")), file=sys.stderr, flush=True)
+            with self.cv:
+                self.refused_until = time.monotonic() + 300
+            return None
+        if r.status >= 500:
+            with self.cv:
+                self.offline_until = time.monotonic() + 30
+            return None
+        if r.status not in (200, 304):
+            with self.cv:
+                self.gone.add(key)
+            return None
+        new = {"expires": time.time() + max(FRESH_MIN, self.max_age(r)),
+               "etag": r.getheader("ETag") or meta.get("etag"),
+               "modified": r.getheader("Last-Modified") or meta.get("modified")}
+        path = self.path(key)
+        tex = None
+        if r.status == 200:
+            tex = self.decode(data)
+            if tex is None:
+                return None
+            try:
+                os.makedirs(os.path.dirname(path), exist_ok=True)
+                with open(path + ".tmp", "wb") as f:
+                    f.write(data)
+                os.replace(path + ".tmp", path)
+                with self.cv:
+                    self.absent.discard(key)
+            except OSError:
+                pass
+        save_json(path[:-4] + ".json", new)
+        return tex
+
+    @staticmethod
+    def max_age(r):
+        for part in (r.getheader("Cache-Control") or "").split(","):
+            k, _, v = part.strip().partition("=")
+            if k == "max-age" and v.isdigit():
+                return int(v)
+        exp = r.getheader("Expires")
+        if exp:
+            try:
+                return email.utils.parsedate_to_datetime(exp).timestamp() - time.time()
+            except (TypeError, ValueError):
+                pass
+        return 0
+
+    @staticmethod
+    def decode(data):
+        try:
+            return Gdk.Texture.new_from_bytes(GLib.Bytes.new(data))
+        except GLib.Error:
+            return None
+
+    def prune(self):
+        """keep the disk cache under CACHE_MAX: the least recently used go"""
+        files, total = [], 0
+        for root, _dirs, names in os.walk(CACHE):
+            for n in names:
+                p = os.path.join(root, n)
+                try:
+                    st = os.stat(p)
+                except OSError:
+                    continue
+                files.append((max(st.st_atime, st.st_mtime), st.st_size, p))
+                total += st.st_size
+        if total <= CACHE_MAX:
+            return
+        files.sort()
+        for _t, size, p in files:
+            if total <= CACHE_MAX * 0.8:
+                break
+            try:
+                os.unlink(p)
+                total -= size
+            except OSError:
+                pass
+
+
+# ---- the map ----
+
+def marker_texture(colour, ring=True):
+    """the position's dot: white ring, coloured middle, soft shadow (2x)"""
+    k, px = 2, 2 * 26
+    surf = cairo.ImageSurface(cairo.FORMAT_ARGB32, px, px)
+    cr = cairo.Context(surf)
+    cr.scale(k, k)
+    for r, a in ((12.5, 0.10), (11.5, 0.16)):
+        cr.arc(13, 14, r, 0, 2 * math.pi)
+        cr.set_source_rgba(0, 0, 0, a)
+        cr.fill()
+    cr.arc(13, 13, 10.5, 0, 2 * math.pi)
+    cr.set_source_rgb(1, 1, 1)
+    cr.fill()
+    rgb = [int(colour[i:i + 2], 16) / 255 for i in (1, 3, 5)]
+    cr.arc(13, 13, 7.5 if ring else 10.5, 0, 2 * math.pi)
+    cr.set_source_rgb(*rgb)
+    cr.fill()
+    return to_texture(surf), 26
+
+
+def cone_texture(width, radius=120):
+    """the heading: a wedge width degrees wide, pointing up, fading out
+    (2x)"""
+    k = 2
+    px = int(2 * radius * k)
+    surf = cairo.ImageSurface(cairo.FORMAT_ARGB32, px, px)
+    cr = cairo.Context(surf)
+    cr.scale(k, k)
+    g = cairo.RadialGradient(radius, radius, 0, radius, radius, radius)
+    g.add_color_stop_rgba(0, 0.16, 0.49, 0.88, 0.85)
+    g.add_color_stop_rgba(0.6, 0.16, 0.49, 0.88, 0.42)
+    g.add_color_stop_rgba(1, 0.16, 0.49, 0.88, 0.0)
+    a = math.radians(width / 2)
+    cr.move_to(radius, radius)
+    cr.arc(radius, radius, radius, -math.pi / 2 - a, -math.pi / 2 + a)
+    cr.close_path()
+    cr.set_source(g)
+    cr.fill()
+    return to_texture(surf), 2 * radius
+
+
+def to_texture(surf):
+    surf.flush()
+    return Gdk.MemoryTexture.new(surf.get_width(), surf.get_height(),
+                                 Gdk.MemoryFormat.B8G8R8A8_PREMULTIPLIED,
+                                 GLib.Bytes.new(bytes(surf.get_data())), surf.get_stride())
+
+
+class MapView(Gtk.Widget):
+    """the tiles and what's on them, drawn by the GPU: each tile a texture,
+    the accuracy a rounded clip, the heading a rotated texture"""
+
+    def __init__(self, store):
+        super().__init__()
+        self.store = store
+        self.cx, self.cy = 0.5, 0.42        # the middle of the view, world units
+        self.zoom = 3.0
+        self.fix = None         # {"x", "y", "lat", "acc", "live"}
+        self.heading = None     # degrees, true (or magnetic) north
+        self.cone_w = 50        # degrees
+        self.cone_dim = False
+        self.last_want = None
+        self.markers = {c: marker_texture(c) for c in (BLUE, GREY)}
+        self.cones = {}
+        self.set_overflow(Gtk.Overflow.HIDDEN)
+        self.set_hexpand(True)
+        self.set_vexpand(True)
+
+    def world(self, zoom=None):
+        return TILE * 2.0 ** (self.zoom if zoom is None else zoom)
+
+    def to_screen(self, x, y):
+        w = self.world()
+        return (self.get_width() / 2 + (x - self.cx) * w,
+                self.get_height() / 2 + (y - self.cy) * w)
+
+    def from_screen(self, sx, sy):
+        w = self.world()
+        return (self.cx + (sx - self.get_width() / 2) / w,
+                self.cy + (sy - self.get_height() / 2) / w)
+
+    def set_view(self, cx, cy, zoom):
+        self.zoom = max(ZMIN, min(ZMAX, zoom))
+        self.cx = cx % 1.0
+        self.cy = max(0.0, min(1.0, cy))
+        self.queue_draw()
+
+    def anchored(self, ax, ay, sx, sy, zoom):
+        """the view at zoom with world point (ax, ay) at screen (sx, sy)"""
+        zoom = max(ZMIN, min(ZMAX, zoom))
+        w = self.world(zoom)
+        return (ax - (sx - self.get_width() / 2) / w,
+                ay - (sy - self.get_height() / 2) / w, zoom)
+
+    def metres_px(self, lat):
+        return self.world() / (EARTH * math.cos(math.radians(lat)))
+
+    def cone(self, width):
+        tex = self.cones.get(width)
+        if tex is None:
+            tex = self.cones[width] = cone_texture(width)
+        return tex
+
+    def do_snapshot(self, s):
+        W, H = self.get_width(), self.get_height()
+        if W <= 0 or H <= 0:
+            return
+        s.append_color(water.rgba(LAND), water.rect(0, 0, W, H))
+        z = max(0, min(ZMAX, round(self.zoom)))
+        n = 1 << z
+        ts = TILE * 2.0 ** (self.zoom - z)
+        world = self.world()
+        ox, oy = self.cx * world - W / 2, self.cy * world - H / 2
+        x0, x1 = math.floor(ox / ts), math.floor((ox + W) / ts)
+        y0, y1 = max(0, math.floor(oy / ts)), min(n - 1, math.floor((oy + H) / ts))
+        missing, coarse = [], {}
+        mx, my = (ox + W / 2) / ts, (oy + H / 2) / ts
+        for ty in range(y0, y1 + 1):
+            for tx in range(x0, x1 + 1):
+                key = (z, tx % n, ty)
+                # whole pixels: no seams between tiles
+                left, top = round(tx * ts - ox), round(ty * ts - oy)
+                r = water.rect(left, top, round((tx + 1) * ts - ox) - left,
+                               round((ty + 1) * ts - oy) - top)
+                tex = self.store.get(key)
+                if tex is not None:
+                    s.append_texture(tex, r)
+                    continue
+                missing.append(((tx + 0.5 - mx) ** 2 + (ty + 0.5 - my) ** 2, key))
+                # meanwhile a coarser tile, stretched
+                for d in range(1, 7):
+                    if z - d < 0:
+                        break
+                    ptex = self.store.peek((z - d, (tx % n) >> d, ty >> d))
+                    if ptex is not None:
+                        size = ts * (1 << d)
+                        s.push_clip(r)
+                        s.append_texture(ptex, water.rect((tx >> d) * size - ox,
+                                                          (ty >> d) * size - oy, size, size))
+                        s.pop()
+                        break
+                else:
+                    # none in memory: ask the disk for them
+                    for d in range(1, 5):
+                        if z - d >= 0:
+                            coarse.setdefault((z - d, (tx % n) >> d, ty >> d), None)
+                    s.append_color(water.rgba("#000000", 0.06),
+                                   water.rect(r.get_x(), r.get_y(), r.get_width(), 1))
+                    s.append_color(water.rgba("#000000", 0.06),
+                                   water.rect(r.get_x(), r.get_y(), 1, r.get_height()))
+        want = (tuple(k for _d, k in sorted(missing)), tuple(coarse))
+        if want != self.last_want:
+            self.last_want = want
+            self.store.want(*want)
+        self.draw_fix(s)
+        self.draw_scale(s, W, H)
+
+    def draw_fix(self, s):
+        f = self.fix
+        if f is None:
+            return
+        px, py = self.to_screen(f["x"], f["y"])
+        # the world wraps: the copy nearest the middle
+        world = self.world()
+        px -= round((px - self.get_width() / 2) / world) * world
+        live = f["live"]
+        colour = BLUE if live else GREY
+        if f.get("acc"):
+            r = f["acc"] * self.metres_px(f["lat"])
+            if r > 9:
+                rr = water.rrect(px - r, py - r, 2 * r, 2 * r, r)
+                s.push_rounded_clip(rr)
+                s.append_color(water.rgba(colour, 0.16 if live else 0.10),
+                               water.rect(px - r, py - r, 2 * r, 2 * r))
+                s.pop()
+                c = water.rgba(colour, 0.70 if live else 0.45)
+                s.append_border(rr, [1.5] * 4, [c] * 4)
+        if self.heading is not None:
+            tex, size = self.cone(self.cone_w)
+            s.save()
+            s.translate(water.point(px, py))
+            s.rotate(self.heading)
+            if self.cone_dim or not live:
+                s.push_opacity(0.45)
+            s.append_texture(tex, water.rect(-size / 2, -size / 2, size, size))
+            if self.cone_dim or not live:
+                s.pop()
+            s.restore()
+        tex, size = self.markers[colour]
+        s.append_texture(tex, water.rect(px - size / 2, py - size / 2, size, size))
+
+    def draw_scale(self, s, W, H):
+        """a scale bar, bottom left: the longest round length under 120 px"""
+        lat = latitude(self.cy)
+        mpp = 1 / self.metres_px(lat)
+        best = None
+        for m in (1, 2, 5, 10, 20, 50, 100, 200, 500, 1000, 2000, 5000, 10000, 20000,
+                  50000, 100000, 200000, 500000, 1000000, 2000000):
+            if m / mpp <= 120:
+                best = m
+        if best is None:
+            return
+        w = best / mpp
+        x, y = 14, H - 104
+        label = "%d km" % (best // 1000) if best >= 1000 else "%d m" % best
+        ink = water.rgba("#222222", 0.85)
+        s.append_color(water.rgba("#FFFFFF", 0.7), water.rect(x - 2, y - 18, w + 4, 24))
+        s.append_color(ink, water.rect(x, y + 2, w, 2))
+        s.append_color(ink, water.rect(x, y - 4, 2, 8))
+        s.append_color(ink, water.rect(x + w - 2, y - 4, 2, 8))
+        water.text(s, self, x + 4, y - 17, label, 13, color="#222222", shadow=False)
+
+
+class MapsApp(ui.AppWindow):
+    def __init__(self, app):
+        self.gps_btn = ui.GlassButton("GPS", icon=ui.ICONS["location"], height=46, size=17,
+                                      toggle=True)
+        self.gps_btn.set_tooltip_text("Switch the GPS receiver (as in Location)")
+        self.gps_btn.connect("clicked", self.on_gps)
+        super().__init__(app, "Maps", "GPS off", actions=(self.gps_btn,), tilt=False)
+        ui.add_css(self.get_display(), CSS)
+        self.connect("close-request", self.on_quit)
+
+        self.conf = load_conf()
+        self.store = TileStore(self.conf, self.on_tile)
+        self.map = MapView(self.store)
+        self.heading = titan_sensors.Heading()
+        self.raw_heading = None
+        self.saved_dec = load_json(DECL_FILE)
+        self.paused = True
+        self.follow = True
+        self.anim = None            # (from (cx, cy, zoom), to, t0, seconds)
+        self.drag_from = None
+        self.pinch = None           # (zoom at the start, the world point held)
+
+        self.sock = None
+        self.buf = b""
+        self.tpv = {}
+        self.sats = None
+        self.gps_on = False
+        self.busy = False
+        self.fix_t = 0.0            # monotonic time of the last fix
+        self.last = None            # the last fix: {"x", "y", "lat", "acc", "time"}
+        self.saved_t = 0.0
+
+        st = load_json(STATE) or {}
+        view = st.get("view")
+        if view:
+            self.map.set_view(view["x"], view["y"], view["zoom"])
+        self.last = st.get("fix")
+        if self.last:
+            self.map.fix = dict(self.last, live=False)
+            if not view:
+                self.map.set_view(self.last["x"], self.last["y"], 15)
+        elif not view and self.saved_dec and "lat" in self.saved_dec:
+            # where the compass last saw a fix
+            x, y = project(self.saved_dec["lat"], self.saved_dec["lon"])
+            self.map.set_view(x, y, 12)
+
+        self.build()
+        self.connect("notify::is-active", lambda *a: self.update_pause())
+        self.add_tick_callback(self.on_tick)
+        GLib.timeout_add(500, self.watch_screen)
+        GLib.timeout_add_seconds(3, self.refresh_gps)
+        GLib.timeout_add_seconds(2, self.ensure_gpsd)
+        GLib.timeout_add_seconds(1, self.show_status)
+        self.refresh_gps()
+        self.show_status()
+
+    # ---- layout ----
+
+    def build(self):
+        over = Gtk.Overlay()
+        over.set_child(self.map)
+        # the map edge to edge, the glass header floating over it
+        self.float_over(over)
+
+        tools = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=10)
+        tools.set_halign(Gtk.Align.END)
+        tools.set_valign(Gtk.Align.END)
+        tools.set_margin_end(14)
+        tools.set_margin_bottom(40)
+        for icon, tip, cb in ((ui.ICONS["plus"], "Zoom in (+)", lambda b: self.zoom_by(1)),
+                              (ui.ICONS["minus"], "Zoom out (-)", lambda b: self.zoom_by(-1)),
+                              (TARGET, "Back to the position, and follow it (C)",
+                               lambda b: self.recentre())):
+            b = ui.GlassButton(icon=icon, height=58)
+            b.set_tooltip_text(tip)
+            b.connect("clicked", cb)
+            tools.append(b)
+        self.centre_btn = b
+        over.add_overlay(tools)
+
+        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=1)
+        box.add_css_class("map-readout")
+        box.set_halign(Gtk.Align.START)
+        box.set_valign(Gtk.Align.END)
+        box.set_margin_start(14)
+        box.set_margin_bottom(14)
+        box.set_can_target(False)
+        self.big = ui.label("", "map-big")
+        self.small = ui.label("", "map-small")
+        self.warn = ui.label("", "map-warn")
+        for w in (self.big, self.small, self.warn):
+            box.append(w)
+        over.add_overlay(box)
+
+        credit = ui.label(self.conf["attribution"], "map-credit")
+        credit.set_halign(Gtk.Align.END)
+        credit.set_valign(Gtk.Align.END)
+        credit.set_margin_end(14)
+        credit.set_margin_bottom(10)
+        credit.set_can_target(False)
+        over.add_overlay(credit)
+
+        drag = Gtk.GestureDrag()
+        drag.connect("drag-begin", self.on_drag_begin)
+        drag.connect("drag-update", self.on_drag_update)
+        self.map.add_controller(drag)
+        self.drag = drag
+        pinch = Gtk.GestureZoom()
+        pinch.set_propagation_phase(Gtk.PropagationPhase.CAPTURE)
+        pinch.connect("begin", self.on_pinch_begin)
+        pinch.connect("scale-changed", self.on_pinch)
+        pinch.connect("end", self.on_pinch_end)
+        self.map.add_controller(pinch)
+        taps = Gtk.GestureClick()
+        taps.connect("pressed", self.on_taps)
+        self.map.add_controller(taps)
+        wheel = Gtk.EventControllerScroll.new(Gtk.EventControllerScrollFlags.VERTICAL |
+                                              Gtk.EventControllerScrollFlags.DISCRETE)
+        wheel.connect("scroll", lambda c, dx, dy: self.zoom_by(-dy * 0.5) or True)
+        self.map.add_controller(wheel)
+        keys = Gtk.EventControllerKey()
+        keys.connect("key-pressed", self.on_map_key)
+        self.add_controller(keys)
+        self.show_follow()
+
+    # ---- moving the map ----
+
+    def stop_follow(self):
+        if self.follow:
+            self.follow = False
+            self.show_follow()
+
+    def show_follow(self):
+        self.centre_btn.set_kind("lit" if self.follow and self.map.fix else "")
+
+    def animate(self, cx, cy, zoom, secs=0.3):
+        m = self.map
+        # the short way round the world
+        cx = m.cx + ((cx - m.cx + 0.5) % 1.0 - 0.5)
+        self.anim = ((m.cx, m.cy, m.zoom), (cx, cy, max(ZMIN, min(ZMAX, zoom))),
+                     time.monotonic(), secs)
+
+    def zoom_by(self, dz, sx=None, sy=None):
+        m = self.map
+        base = self.anim[1] if self.anim else (m.cx, m.cy, m.zoom)
+        zoom = round(base[2] + dz) if dz in (1, -1) else base[2] + dz
+        if sx is None or self.follow and m.fix:
+            cx, cy = (m.fix["x"], m.fix["y"]) if self.follow and m.fix else base[:2]
+            self.animate(cx, cy, zoom)
+        else:
+            ax, ay = m.from_screen(sx, sy)
+            self.animate(*m.anchored(ax, ay, sx, sy, zoom))
+
+    def recentre(self):
+        f = self.map.fix
+        self.follow = True
+        self.show_follow()
+        if f is None:
+            self.big.set_text("No position yet")
+            return
+        self.animate(f["x"], f["y"], max(self.map.zoom, 15 if f["live"] else 13), 0.45)
+
+    def on_drag_begin(self, g, x, y):
+        self.drag_from = (self.map.cx, self.map.cy)
+        self.anim = None
+
+    def on_drag_update(self, g, dx, dy):
+        if self.pinch or self.drag_from is None:
+            return
+        if abs(dx) + abs(dy) > 6:
+            self.stop_follow()
+        w = self.map.world()
+        self.map.set_view(self.drag_from[0] - dx / w, self.drag_from[1] - dy / w, self.map.zoom)
+
+    def on_pinch_begin(self, g, seq):
+        ok, x, y = g.get_bounding_box_center()
+        if not ok:
+            return
+        self.anim = None
+        self.stop_follow()
+        self.pinch = (self.map.zoom, self.map.from_screen(x, y))
+
+    def on_pinch(self, g, scale):
+        ok, x, y = g.get_bounding_box_center()
+        if not ok or not self.pinch or scale <= 0:
+            return
+        z0, (ax, ay) = self.pinch
+        self.map.set_view(*self.map.anchored(ax, ay, x, y, z0 + math.log2(scale)))
+
+    def on_pinch_end(self, g, seq):
+        self.pinch = None
+        # a finger left on the map drags on from here
+        ok, dx, dy = self.drag.get_offset()
+        w = self.map.world()
+        self.drag_from = (self.map.cx + dx / w, self.map.cy + dy / w) if ok else None
+
+    def on_taps(self, g, n, x, y):
+        if n == 2:
+            self.zoom_by(1, x, y)
+
+    def on_map_key(self, ctl, keyval, code, state):
+        name = Gdk.keyval_name(keyval) or ""
+        m = self.map
+        step = 0.25 * min(m.get_width(), m.get_height()) / m.world()
+        pans = {"Left": (-step, 0), "Right": (step, 0), "Up": (0, -step), "Down": (0, step)}
+        if name in ("plus", "equal", "KP_Add"):
+            self.zoom_by(1)
+        elif name in ("minus", "KP_Subtract"):
+            self.zoom_by(-1)
+        elif name in pans:
+            self.stop_follow()
+            dx, dy = pans[name]
+            self.animate(m.cx + dx, m.cy + dy, m.zoom, 0.15)
+        elif name in ("c", "C", "space", "Return"):
+            self.recentre()
+        elif name in ("g", "G"):
+            self.gps_btn.set_active(not self.gps_btn.get_active())
+            self.on_gps(self.gps_btn)
+        else:
+            return False
+        return True
+
+    def on_tile(self):
+        self.map.queue_draw()
+
+    # ---- running or paused ----
+
+    def watch_screen(self):
+        self.update_pause()
+        return True
+
+    def update_pause(self):
+        paused = not self.is_active() or titan_sensors.screen_off()
+        if paused != self.paused:
+            self.paused = paused
+            if paused:
+                self.heading.stop()
+            else:
+                self.heading.start()
+
+    def on_tick(self, widget, clock):
+        m = self.map
+        if self.anim:
+            a, b, t0, secs = self.anim
+            t = min(1.0, (time.monotonic() - t0) / secs)
+            e = 1 - (1 - t) ** 3
+            m.set_view(*(p + (q - p) * e for p, q in zip(a, b)))
+            if t >= 1.0:
+                self.anim = None
+        if self.paused:             # the sensors are off
+            return True
+        h = self.heading.update()
+        if h is not None:
+            dec = self.declination()
+            if dec is not None:
+                h = (h + dec) % 360
+            if self.raw_heading is None:
+                self.raw_heading = h
+            else:
+                d = (h - self.raw_heading + 540) % 360 - 180
+                self.raw_heading = (self.raw_heading + 0.18 * d) % 360
+            q = self.heading.quality()
+            width = 50 if q >= 2 else 90
+            dim = self.heading.disturbed()
+            if (m.heading is None or abs((self.raw_heading - m.heading + 540) % 360 - 180) > 0.5
+                    or width != m.cone_w or dim != m.cone_dim):
+                m.heading, m.cone_w, m.cone_dim = self.raw_heading, width, dim
+                m.queue_draw()
+        return True
+
+    def on_quit(self, *a):
+        self.heading.stop()
+        if self.sock:
+            self.sock.close()
+        self.save_state()
+        return False
+
+    def save_state(self):
+        m = self.map
+        save_json(STATE, {"view": {"x": m.cx, "y": m.cy, "zoom": m.zoom}, "fix": self.last})
+
+    # ---- the GPS ----
+
+    def refresh_gps(self):
+        if not self.busy:
+            on = location_on()
+            if on != self.gps_on:
+                self.gps_on = on
+                if not on:
+                    self.tpv, self.sats = {}, None
+                    self.lose_fix()
+            self.gps_btn.set_active(on)
+        return True
+
+    def on_gps(self, b):
+        if self.busy:
+            return
+        self.busy = True
+        proc = subprocess.Popen([TITAN_LOCATION, "on" if b.get_active() else "off"])
+        GLib.child_watch_add(GLib.PRIORITY_DEFAULT, proc.pid, self.gps_done)
+        self.show_status()
+
+    def gps_done(self, pid, status):
+        self.busy = False
+        self.refresh_gps()
+        self.show_status()
+
+    def ensure_gpsd(self):
+        if self.sock is None and self.gps_on:
+            try:
+                s = socket.create_connection(GPSD, timeout=2)
+                s.sendall(b'?WATCH={"enable":true,"json":true}\n')
+                s.setblocking(False)
+                self.sock = s
+                GLib.io_add_watch(s.fileno(), GLib.IO_IN | GLib.IO_HUP | GLib.IO_ERR, self.on_gpsd)
+            except OSError:
+                self.sock = None
+        return True
+
+    def on_gpsd(self, fd, cond):
+        try:
+            data = self.sock.recv(65536)
+        except BlockingIOError:
+            return True
+        except OSError:
+            data = b""
+        if not data:
+            self.sock.close()
+            self.sock = None
+            return False
+        self.buf += data
+        while b"\n" in self.buf:
+            line, self.buf = self.buf.split(b"\n", 1)
+            try:
+                msg = json.loads(line)
+            except ValueError:
+                continue
+            if msg.get("class") == "TPV":
+                self.on_tpv(msg)
+            elif msg.get("class") == "SKY":
+                sats = msg.get("satellites")
+                if sats is not None:
+                    self.sats = (sum(1 for x in sats if x.get("used")), len(sats))
+                elif "uSat" in msg:
+                    self.sats = (msg.get("uSat", 0), msg.get("nSat", 0))
+        return True
+
+    def on_tpv(self, t):
+        self.tpv = t
+        lat, lon = t.get("lat"), t.get("lon")
+        if t.get("mode", 0) < 2 or lat is None or lon is None:
+            return
+        x, y = project(lat, lon)
+        acc = t.get("eph") or max(t.get("epx") or 0, t.get("epy") or 0) or None
+        first = self.map.fix is None or not self.map.fix["live"]
+        self.map.fix = {"x": x, "y": y, "lat": lat, "acc": acc, "live": True}
+        self.fix_t = time.monotonic()
+        self.last = {"x": x, "y": y, "lat": lat, "acc": acc, "time": time.time()}
+        if self.follow:
+            zoom = max(self.map.zoom, 16) if first else self.map.zoom
+            self.animate(x, y, zoom, 0.6 if first else 0.4)
+        self.map.queue_draw()
+        self.show_follow()
+        self.remember_declination(t)
+        if time.time() - self.saved_t > 30:
+            self.saved_t = time.time()
+            self.save_state()
+
+    def lose_fix(self):
+        f = self.map.fix
+        if f and f["live"]:
+            f["live"] = False
+            self.map.queue_draw()
+
+    def declination(self):
+        """east-positive, from gpsd with a fix, else the last fix's (the
+        compass's file)"""
+        if self.gps_on and self.tpv.get("mode", 0) >= 2 and self.tpv.get("magvar") is not None:
+            return self.tpv["magvar"]
+        return (self.saved_dec or {}).get("magvar")
+
+    def remember_declination(self, t):
+        # as titan-compass does: true north later without the GPS
+        dec = t.get("magvar")
+        if dec is None:
+            return
+        old = self.saved_dec or {}
+        if abs(old.get("magvar", 999) - dec) < 0.05 and time.time() - old.get("saved", 0) < 3600:
+            return
+        self.saved_dec = {"magvar": dec, "lat": t["lat"], "lon": t["lon"],
+                          "time": t.get("time"), "saved": time.time()}
+        save_json(DECL_FILE, self.saved_dec)
+
+    # ---- the readout ----
+
+    def show_cells(self):
+        """the cells' estimate in the marker's place while GPS has no fix: when there's no last
+        fix, or the phone moved far from it"""
+        f = self.map.fix
+        if f and f["live"]:
+            return
+        c = cell_estimate()
+        if not c:
+            return
+        lat, lon, acc = c
+        if self.last and not (f and f.get("cells")):
+            lon_last = self.last["x"] * 360.0 - 180.0
+            if distance(self.last["lat"], lon_last, lat, lon) <= max(MOVED, 3 * acc):
+                return
+        x, y = project(lat, lon)
+        first = not (f and f.get("cells"))
+        self.map.fix = {"x": x, "y": y, "lat": lat, "acc": acc, "live": False, "cells": True}
+        if first and self.follow:
+            self.animate(x, y, 12, 0.45)
+        self.map.queue_draw()
+
+    def show_status(self):
+        f = self.map.fix
+        if f and f["live"] and time.monotonic() - self.fix_t > STALE:
+            self.lose_fix()
+        self.show_cells()
+        f = self.map.fix
+        mode = self.tpv.get("mode", 0)
+        if self.busy:
+            sub = "Switching the GPS…"
+        elif not self.gps_on:
+            sub = "GPS off"
+        elif self.sock is None:
+            sub = "Waiting for gpsd…"
+        else:
+            sub = FIX.get(mode, "?") if mode >= 2 else FIX[1]
+            if self.sats:
+                sub += " · %d of %d satellites" % self.sats
+        if sub != self.header.subtitle.get_text():
+            self.header.set_subtitle(sub)
+
+        if f and f["live"]:
+            big = "±%.0f m" % f["acc"] if f.get("acc") else "Accuracy unknown"
+        elif f and f.get("cells"):
+            big = "\u2248 ±%.0f km (cell towers)" % max(0.1, f["acc"] / 1000)
+        elif self.last:
+            age = time.time() - self.last.get("time", time.time())
+            big = "Last fix %s ago" % fmt_age(age)
+        else:
+            big = "No position"
+        hd = self.map.heading
+        if hd is None:
+            small = "No compass" if not self.heading.available() else "Compass starting…"
+        else:
+            small = "Facing %s %d° %s" % (POINTS[int((hd % 360 + 11.25) / 22.5) % 16],
+                                          round(hd) % 360,
+                                          "true" if self.declination() is not None else "magnetic")
+            if self.heading.disturbed():
+                small += " · magnet nearby?"
+            elif self.heading.quality() < 2:
+                small += " · calibrate in Compass"
+        warn = self.store.status() or ""
+        for lab, text in ((self.big, big), (self.small, small), (self.warn, warn)):
+            if lab.get_text() != text:
+                lab.set_text(text)
+        self.warn.set_visible(bool(warn))
+        self.show_follow()
+        return True
+
+
+if __name__ == "__main__":
+    sys.exit(ui.run("org.titanpocket.maps", MapsApp, lock="titan-maps"))

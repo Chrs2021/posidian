@@ -1,0 +1,2 @@
+# Titan Pocket: Debian root on the 64 GiB "linux" partition (/dev/sdc43)
+LABEL=titanroot  /  ext4  defaults,noatime  0  1

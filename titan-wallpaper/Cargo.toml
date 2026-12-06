@@ -1,0 +1,23 @@
+[package]
+name = "titan-wallpaper"
+version = "0.1.0"
+edition = "2024"
+description = "the Display settings app"
+license = "GPL-2.0-or-later"
+publish = false
+
+[[bin]]
+name = "titan-wallpaper"
+path = "src/main.rs"
+
+[dependencies]
+gtk = { package = "gtk4", version = "0.9", features = ["v4_8"] }
+libc = "0.2"
+titan-ui = { path = "../titan-ui" }
+titan-auth = { path = "../titan-auth" }
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 4
+strip = true
