@@ -20,6 +20,7 @@ dovecot-pop3d
 e2fsprogs
 erofs-utils
 fdisk
+file
 flex
 git
 gnupg
