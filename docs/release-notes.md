@@ -1,8 +1,12 @@
 # pOSidian community release 1: release notes
 
-Draft, 2026-12-01. For the Unihertz Titan Pocket (MT6771, 6 GB, 128 GB). Debian 13 (trixie,
+Released 2026-12-06. For the Unihertz Titan Pocket (MT6771, 6 GB, 128 GB). Debian 13 (trixie,
 arm64), Linux 6.12.118 with our drivers, our own compositor and apps. Installed beside Android:
 Android's system stays, and pOSidian lives on its own partition ([install.md](install.md)).
+
+> **⚠️ No warranty, no responsibility.** pOSidian is an unofficial hobby project. Installing it
+> can erase your data or leave the phone unable to start, and you do so entirely at your own
+> risk; see [Disclaimer](#disclaimer) below.
 
 > **⚠️ Emergency calls are not supported.** Don't rely on this phone to reach 911, 112 or any
 > other emergency number.
@@ -109,3 +113,19 @@ not yet tried on the real thing.
 These stay personal and aren't in the community image: the IR remote with its IR database, the
 Nokia E72 emulator, the call voice changer and the EVS codec. Apps that plug in from
 repositories of their own aren't in it either.
+
+## Disclaimer
+
+pOSidian is an unofficial hobby project. It is not affiliated with, endorsed by or supported by
+Unihertz, MediaTek, Google or any carrier.
+
+This release is provided "as is", without warranty of any kind, express or implied, including
+but not limited to the warranties of merchantability and fitness for a particular purpose, as
+set out in the GNU General Public License that covers it (sections 11 and 12 of version 2,
+sections 15 and 16 of version 3).
+
+You install and use it entirely at your own risk. Unlocking the bootloader and installing it can
+erase your data, void your warranty, break Android on the phone or leave the phone unable to
+start. The authors and contributors accept no responsibility or liability for any damage, data
+loss, cost, missed or failed calls and messages (including emergency calls), problems with your
+carrier, or any other consequence of downloading, installing or using it.

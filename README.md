@@ -118,6 +118,15 @@ Building: `docs/userspace.md` and `docs/debian.md`; the Rust programs build in t
 
 This repository is synced from the working tree by `tools/publish.py --userspace`.
 
+## Disclaimer
+
+pOSidian is an unofficial hobby project, not affiliated with or endorsed by Unihertz, MediaTek,
+Google or any carrier. It comes with no warranty of any kind (see the GPL's sections on that),
+and you install and use it entirely at your own risk: installing can erase your data or leave
+the phone unable to start, and emergency calls are not supported. The authors and contributors
+accept no responsibility for any damage, data loss or other consequence of using it. The full
+text is in the [release notes](docs/release-notes.md#disclaimer).
+
 ## License
 
 pOSidian's own programs are free software under the GNU General Public License, version 2 or
