@@ -74,7 +74,10 @@ not yet tried on the real thing.
   About.
 - Sharing with Apple devices over AirDrop (AWDL): experimental.
 - Android apps through Waydroid (Android 13): its calls, texts and mobile data go through the
-  phone's own service; its cameras come from the phone's (untested in Android).
+  phone's own service; its cameras come from the phone's (untested in Android). Android itself
+  isn't in the image: Android settings downloads it on the phone, with Google's apps or
+  without (Settings → Android settings → System); signing in to Google Play needs the device
+  registered with Google first (google.com/android/uncertified).
 
 ## Limitations
 
@@ -85,7 +88,6 @@ not yet tried on the real thing.
 - The EVS codec (patent-encumbered): calls use AMR-WB.
 - The fingerprint reader: the sensor is identified, but there's no capture or matching. PIN and
   password locks only.
-- Google Play in Android (Waydroid's image has none).
 
 ### Known issues
 
