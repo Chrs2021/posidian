@@ -110,12 +110,6 @@ not yet tried on the real thing.
 - A computer with fastboot, Python 3, pyserial and mtkclient for the install.
 - Android stays on the phone but needs its data formatted before it starts again.
 
-## Not part of this release
-
-These stay personal and aren't in the community image: the IR remote with its IR database, the
-Nokia E72 emulator, the call voice changer and the EVS codec. Apps that plug in from
-repositories of their own aren't in it either.
-
 ## Disclaimer
 
 pOSidian is an unofficial hobby project. It is not affiliated with, endorsed by or supported by
