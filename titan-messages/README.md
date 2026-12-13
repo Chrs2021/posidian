@@ -4,9 +4,10 @@
 
 ![titan-messages](../screenshots/messages.png)
 
-Text messages for the Titan Pocket, and a proof of concept for GTK apps in
-Rust beside the Python ones. Conversations from titan-ims's store, sending through its socket.
-It has the Python apps' CSS, but not yet their GPU water controls (docs/desktop.md).
+Text messages for the Titan Pocket, on titan-ui like the other apps (its
+frame, water panels, glass buttons and water scroll bar). Conversations from titan-ims's
+store, sending through its socket. In a group each message names who wrote it, by contact
+name where the number is a contact.
 
 | | |
 |---|---|

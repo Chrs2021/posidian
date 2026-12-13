@@ -3530,6 +3530,16 @@ Measured on the phone with `tools/mainline/test/appcompare.py`: medians of 5 run
 
 Rust starts 25-35 % faster, using less than half the CPU, with about 25 % less memory. Scrolling is the same in all three, so the limit is not the language. It is near half the display's rate, with the GPU read at 300 MHz afterwards; what sets it was not measured. The "same widgets" twin has no wallpaper, and Rust's is a CSS gradient, so the rows are close but not identical. Most of the memory and frame time are GTK's and the GL driver's in all of them.
 
+**On `titan-ui` (2026-12-12).** Messages now uses the crate's frame like the other apps: the
+wallpaper, `AppWindow`'s header (back, title, the status as its subtitle, a round "plus" for a new
+message), the conversations in a water panel under `frame::scroll`, a conversation under
+`water_scroll`, and glass buttons for Send, the message class and Continue; the class row is a
+`Choice`. Its own `theme.css` and `edge.rs` are no longer used by it, but titan-camera still
+includes both. Built and its 8 tests run in the sysroot; installed on the phone (from
+`/var/local/bin`, bound by `titan-until-image.service` until the next image). Not measured again
+with `appcompare.py`, and not yet rendered headless (the headless Weston is not in the rebuilt
+build tree).
+
 ## The shared UI files and the Rust port, `titan-ui` (2026-11-10)
 
 **Shared files.** The theme's CSS, the water's GLSL, the icons and the
@@ -3576,7 +3586,8 @@ IIO device only, not the 4.14 kernel's misc devices.
 All of `titan_ui4`'s and `titan_water4`'s widgets are ported. Not checked:
 the live tilt and motion from the sensor (the render check holds the tilt
 with `TITAN_WATER_TILT`; it has no sensor), and anything by touch or on the
-phone. Next: the Rust apps (Messages, Dialer, Camera) move onto the crate.
+phone. Next: the Rust apps (Messages, Dialer, Camera) move onto the crate;
+Messages moved 2026-12-12 (below).
 
 **The first app on `titan-ui`: Radio** (2026-11-12). `userspace/titan-radio`
 ports `titan-radio-gui` (docs/drivers/fm.md). It needed three additions to
