@@ -145,7 +145,8 @@ struct SosChild {
 /// An MMS job's outcome, for the main loop (which owns the inbox and the control socket)
 enum MmsDone {
     /// `mid`: the placeholder a retried download replaces
-    Received { peer: String, body: String, mid: Option<i64> },
+    /// `sender`: who wrote it, when the thread is a group (`peer` the group's numbers)
+    Received { peer: String, body: String, mid: Option<i64>, sender: Option<String> },
     Failed { peer: String, why: String, mid: Option<i64>, url: String, tid: String },
     Sent { mid: i64, ok: bool, why: String },
 }
@@ -2009,7 +2010,7 @@ impl Ua {
     fn mms_poll(&mut self) {
         while let Ok(d) = self.mms_rx.try_recv() {
             match d {
-                MmsDone::Received { peer, body, mid } => {
+                MmsDone::Received { peer, body, mid, sender } => {
                     let mid = match mid {
                         Some(m) => {
                             self.mms_inflight.remove(&m);
@@ -2017,9 +2018,15 @@ impl Ua {
                             v.retain(|p| p.mid != m);
                             mms::save_pending(&v);
                             self.inbox.set_body(m, &body, "new");
+                            if let Some(s) = &sender {
+                                self.inbox.set_sender(m, s);
+                            }
                             m
                         }
-                        None => self.inbox.add(&peer, "in", &body, "new"),
+                        None => match &sender {
+                            Some(s) => self.inbox.add_from(&peer, &body, "new", s),
+                            None => self.inbox.add(&peer, "in", &body, "new"),
+                        },
                     };
                     log("MMS: received");
                     self.emit(obj(vec![("ev", js("sms")), ("id", J::Num(mid as f64))]));
@@ -3124,14 +3131,18 @@ fn mms_download(url: &str, tid: &str, mccmnc: &str, own: &[String], from: &str, 
     let mut people: Vec<String> = p.from.iter().chain(p.to.iter()).chain(p.cc.iter()).map(|a| sms::sms_number(a)).filter(|a| !a.is_empty() && !me.contains(a)).collect();
     people.sort();
     people.dedup();
-    let peer = if people.len() > 1 { people.join(",") } else { p.from.as_ref().map(|f| sms::sms_number(f)).unwrap_or_else(|| from.to_string()) };
+    let writer = p.from.as_ref().map(|f| sms::sms_number(f)).filter(|f| !f.is_empty());
+    let group = people.len() > 1;
+    let peer = if group { people.join(",") } else { writer.clone().unwrap_or_else(|| from.to_string()) };
+    // in a group the thread doesn't say who wrote it: kept beside it (Messages names them)
+    let sender = if group { writer } else { None };
     // the acknowledgement, so the MMSC stops sending the notification
     if !tid.is_empty() {
         if let Err(e) = mms::post(&mmsc, &proxy, &mms::notifyresp(tid), &dir.join("ack.pdu")) {
             log(&format!("MMS: acknowledgement: {e}"));
         }
     }
-    MmsDone::Received { peer, body: mms::body_text(&text, &files), mid }
+    MmsDone::Received { peer, body: mms::body_text(&text, &files), mid, sender }
 }
 
 /// Build and post an m-send-req; Ok when the MMSC accepted it (runs in a thread)

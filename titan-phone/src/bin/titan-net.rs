@@ -3,7 +3,8 @@
 //!     titan-net status            the state, as JSON
 //!     titan-net wifi on|off       Wi-Fi; stays off across boots
 //!     titan-net airplane on|off   Wi-Fi, Bluetooth and the modem off; off restores them
-//!     titan-net cell on|off       cellular data as the fallback when Wi-Fi has no route
+//!     titan-net cell on|off       cellular data as the fallback when Wi-Fi has no route, and
+//!                                 for MMS (titan-ims asks for it through DATA_WANTED)
 //!     titan-net voice on|off      the modem on and registered, for calls over LTE (titan-ims)
 //!     titan-net emergency on|off  the radio on for an emergency call, whatever airplane mode
 //!                                 says and with no SIM; off again once the call (and its
@@ -49,6 +50,11 @@ const IMS: &str = "titan-ims";
 const IMS_METRIC: &str = "metric 4096"; // titan-ims's route on its own interface, not data's
 const LTEDATA: &str = "/usr/local/bin/titan-ltedata";
 const GRACE: u64 = 15; // seconds without a Wi-Fi route before LTE comes up
+// titan-ims writes this when an MMS needs the carrier's network (the MMSC is only reachable from
+// it) and there is no data: data comes up then, Wi-Fi or not. Each write (its time) is one
+// request, answered once; one older than WANTED_FOR is stale
+const DATA_WANTED: &str = "/run/titan-net/data-wanted";
+const WANTED_FOR: u64 = 120;
 const TICK: u64 = 5;
 const CLAT: &str = "clat";
 const CLAT_DIR: &str = "/run/titan-net";
@@ -465,7 +471,16 @@ fn cell_stop(st: &mut State) {
     st.save_one("cell_started_modem", false);
 }
 
-fn cell_start(st: &mut State) {
+/// A request for data from titan-ims (DATA_WANTED), by its time, while it is fresh
+fn data_wanted() -> Option<std::time::SystemTime> {
+    let t = fs::metadata(DATA_WANTED).and_then(|m| m.modified()).ok()?;
+    let age = std::time::SystemTime::now().duration_since(t).unwrap_or_default();
+    (age.as_secs() < WANTED_FOR).then_some(t)
+}
+
+/// `restart`: on a failed start, restart the modem for a clean PDN report (the fallback; not for
+/// an MMS's request, which would drop the IMS registration each time one failed)
+fn cell_start(st: &mut State, restart: bool) {
     if !active(MODEM) {
         st.save_one("cell_started_modem", true);
         run_t(&["systemctl", "start", MODEM], 90);
@@ -484,7 +499,7 @@ fn cell_start(st: &mut State) {
     let (rc, out) = run(&[LTEDATA, "--default"]);
     let out = out.trim();
     println!("ltedata: {}", if out.is_empty() { format!("rc {rc}") } else { out.to_string() });
-    if rc != 0 && !cell_up() {
+    if rc != 0 && !cell_up() && restart {
         // an active PDN gets no second report: restart for a clean one
         run_t(&["systemctl", "restart", MODEM], 90);
     }
@@ -823,6 +838,7 @@ fn daemon() -> ! {
     clat.stop(); // from a daemon before this one
     let mut down = 0;
     let mut watch = RegWatch::new();
+    let mut answered: Option<std::time::SystemTime> = None; // the last DATA_WANTED acted on
     loop {
         let mut st = State::load();
         let want = st.get("cell") && !st.get("airplane");
@@ -869,13 +885,20 @@ fn daemon() -> ! {
             } else {
                 clat.sync();
             }
+        } else if let Some(t) = data_wanted().filter(|t| answered != Some(*t)) {
+            // an MMS: data now, beside Wi-Fi (LTE's routes sit behind it); once up it stays, as
+            // after a fallback
+            answered = Some(t);
+            println!("data asked for (MMS)");
+            pdn.close();
+            cell_start(&mut st, false);
         } else if has_route("wlan0") {
             lost = None;
         } else {
             let since = *lost.get_or_insert_with(Instant::now);
             if since.elapsed() >= Duration::from_secs(GRACE) {
                 pdn.close(); // ltedata.py and a modem restart want a clear field
-                cell_start(&mut st);
+                cell_start(&mut st, true);
             }
         }
         if pdn.port.is_some() {

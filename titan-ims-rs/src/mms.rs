@@ -6,8 +6,8 @@
 //!
 //! The MMSC comes from /etc/titan-ims/mms.conf (`mmsc=`, `proxy=`) when it exists, else from
 //! mobile-broadband-provider-info for the SIM's MCC/MNC. Fetching and posting go through curl
-//! bound to the cellular interface that has the default route (the MMSC is only reachable
-//! from the carrier's network).
+//! bound to the cellular data interface that has a default route (the MMSC is only reachable
+//! from the carrier's network); with none, titan-net is asked to bring data up (`need_data`).
 use crate::util::{log, run_t};
 use std::path::{Path, PathBuf};
 
@@ -536,21 +536,55 @@ fn host_port(url: &str) -> Option<String> {
     Some(if has_port { auth.to_string() } else { format!("{auth}:{}", if scheme.eq_ignore_ascii_case("https") { 443 } else { 80 }) })
 }
 
+/// The cellular data interface with a default route (IPv6 first), or None. Not the IMS PDN's:
+/// its route (metric 4096, src/modem.rs) goes to an APN that has no DNS and no way to the MMSC,
+/// and it is the only cellular route while Wi-Fi is up and data has not been brought up.
 pub fn cell_iface() -> Option<String> {
-    for fam in ["-6", "-4"] {
-        let (_, out) = run_t(&["ip", fam, "route", "show", "default"], 5);
-        for l in out.lines() {
-            let mut w = l.split_whitespace();
-            while let Some(x) = w.next() {
-                if x == "dev" {
-                    if let Some(d) = w.next().filter(|d| d.starts_with("ccmni") || *d == "clat") {
-                        return Some(d.to_string());
-                    }
-                }
+    ["-6", "-4"].iter().find_map(|fam| data_dev(&run_t(&["ip", fam, "route", "show", "default"], 5).1))
+}
+
+/// The first `ccmni` or `clat` device in `ip route show default`'s lines, skipping the IMS route
+fn data_dev(routes: &str) -> Option<String> {
+    routes.lines().filter(|l| !l.split_whitespace().collect::<Vec<_>>().windows(2).any(|w| w == ["metric", "4096"])).find_map(|l| {
+        let mut w = l.split_whitespace();
+        while let Some(x) = w.next() {
+            if x == "dev" {
+                return w.next().filter(|d| d.starts_with("ccmni") || *d == "clat").map(str::to_string);
             }
         }
+        None
+    })
+}
+
+/// titan-net brings data up when asked, Wi-Fi or not (docs/modem.md, "Network switches")
+const DATA_WANTED: &str = "/run/titan-net/data-wanted";
+const NET_STATE: &str = "/var/lib/titan-net/state.json";
+const DATA_WAIT: u64 = 45;
+
+/// A cellular data interface for the MMSC: the one up, else ask titan-net for one and wait.
+/// titan-net keeps LTE data down while Wi-Fi has a route, and the MMSC is only reachable from
+/// the carrier's network, so every MMS on Wi-Fi went out on the IMS PDN and failed (2026-12-11).
+pub fn need_data() -> Result<String, String> {
+    if let Some(d) = cell_iface() {
+        return Ok(d);
     }
-    None
+    let state = std::fs::read_to_string(NET_STATE).unwrap_or_default();
+    if state.replace(' ', "").contains("\"cell\":false") {
+        return Err("Cellular data is off (Phone Settings): MMS needs it".into());
+    }
+    let _ = std::fs::create_dir_all("/run/titan-net");
+    // the request is the file's time: titan-net answers each one once
+    std::fs::write(DATA_WANTED, b"mms\n").map_err(|e| format!("asking titan-net for data: {e}"))?;
+    log("MMS: no cellular data: asked titan-net for it");
+    let t0 = std::time::Instant::now();
+    while t0.elapsed().as_secs() < DATA_WAIT {
+        std::thread::sleep(std::time::Duration::from_secs(1));
+        if let Some(d) = cell_iface() {
+            log(&format!("MMS: cellular data up in {} s", t0.elapsed().as_secs()));
+            return Ok(d);
+        }
+    }
+    Err(format!("no cellular data after {DATA_WAIT} s"))
 }
 
 fn curl_base(route: &(Option<String>, Option<String>), proxy: &Option<String>) -> Vec<String> {
@@ -570,6 +604,7 @@ fn curl_base(route: &(Option<String>, Option<String>), proxy: &Option<String>) -
 
 /// GET a message from the MMSC (the notification's Content-Location)
 pub fn fetch(url: &str, proxy: &Option<String>, out: &Path) -> Result<Vec<u8>, String> {
+    need_data()?;
     let iface = iface_for(url, proxy);
     let mut a = curl_base(&iface, proxy);
     a.extend(["-o".into(), out.to_string_lossy().into_owned(), url.to_string()]);
@@ -583,6 +618,7 @@ pub fn fetch(url: &str, proxy: &Option<String>, out: &Path) -> Result<Vec<u8>, S
 
 /// POST a PDU to the MMSC; the answer's bytes
 pub fn post(mmsc: &str, proxy: &Option<String>, pdu: &[u8], tmp: &Path) -> Result<Vec<u8>, String> {
+    need_data()?;
     std::fs::write(tmp, pdu).map_err(|e| e.to_string())?;
     let answer = tmp.with_extension("answer");
     let iface = iface_for(mmsc, proxy);
@@ -676,6 +712,23 @@ pub fn log_pdu(what: &str, p: &Pdu) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn data_dev_skips_the_ims_route() {
+        // the phone on Wi-Fi with only the IMS PDN up (2026-12-11), then with data up beside it
+        let ims_only = "default via fe80::1 dev wlan0 proto ra metric 600 pref high\n\
+                        unreachable default dev lo metric 4095 pref medium\n\
+                        default dev ccmni0 metric 4096 pref medium\n";
+        assert_eq!(data_dev(ims_only), None);
+        let both = "default via fe80::1 dev wlan0 proto ra metric 600 pref high\n\
+                    default dev ccmni1 metric 1024 pref medium\n\
+                    unreachable default dev lo metric 4095 pref medium\n\
+                    default dev ccmni0 metric 4096 pref medium\n";
+        assert_eq!(data_dev(both).as_deref(), Some("ccmni1"));
+        assert_eq!(data_dev("default dev clat metric 2048\n").as_deref(), Some("clat"));
+        // metric 40960 is not the IMS route
+        assert_eq!(data_dev("default dev ccmni2 metric 40960\n").as_deref(), Some("ccmni2"));
+    }
 
     #[test]
     fn pending_and_aaaa() {

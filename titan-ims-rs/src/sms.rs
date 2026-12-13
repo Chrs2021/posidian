@@ -521,6 +521,11 @@ impl Inbox {
              CREATE TABLE IF NOT EXISTS parts (peer TEXT, ref INTEGER, total INTEGER, seq INTEGER, body TEXT, at INTEGER,\
              PRIMARY KEY (peer, ref, total, seq));",
         );
+        // who wrote an incoming message in a group thread (its peer is the group's numbers);
+        // NULL elsewhere. Added 2026-12-11: older stores get the column, their rows stay NULL
+        if db.query_col("SELECT 1 FROM pragma_table_info('messages') WHERE name = 'sender'", &[]).is_empty() {
+            db.exec("ALTER TABLE messages ADD COLUMN sender TEXT");
+        }
         Inbox { db }
     }
 
@@ -529,6 +534,25 @@ impl Inbox {
             "INSERT INTO messages (at, peer, dir, body, state) VALUES (?,?,?,?,?)",
             &[sql::P::I(now() as i64), sql::P::T(peer.into()), sql::P::T(direction.into()), sql::P::T(body.into()), sql::P::T(state.into())],
         )
+    }
+
+    /// an incoming message in a group thread, with who wrote it
+    pub fn add_from(&self, peer: &str, body: &str, state: &str, sender: &str) -> i64 {
+        self.db.run(
+            "INSERT INTO messages (at, peer, dir, body, state, sender) VALUES (?,?,'in',?,?,?)",
+            &[sql::P::I(now() as i64), sql::P::T(peer.into()), sql::P::T(body.into()), sql::P::T(state.into()), sql::P::T(sender.into())],
+        )
+    }
+
+    /// a group message's writer, once known (a retried download over its placeholder)
+    pub fn set_sender(&self, mid: i64, sender: &str) {
+        self.db.run("UPDATE messages SET sender=? WHERE id=?", &[sql::P::T(sender.into()), sql::P::I(mid)]);
+    }
+
+    /// a stored message's writer (tests)
+    #[cfg(test)]
+    pub fn sender(&self, mid: i64) -> Option<String> {
+        self.db.query_col("SELECT sender FROM messages WHERE id=? AND sender IS NOT NULL", &[sql::P::I(mid)]).into_iter().next()
     }
 
     /// a stored message's text and state (a downloaded MMS over its placeholder)
@@ -572,6 +596,33 @@ pub fn sms_number(to: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn inbox_keeps_a_group_messages_sender() {
+        let dir = std::env::temp_dir().join(format!("titan-ims-sender-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let path = dir.join("m.sqlite3");
+        let path = path.to_str().unwrap();
+        // a store from before the column: opening adds it, and the old row stays NULL
+        {
+            let old = sql::Db::open(path).unwrap();
+            old.exec("CREATE TABLE messages (id INTEGER PRIMARY KEY, at INTEGER, peer TEXT, dir TEXT, body TEXT, state TEXT)");
+            old.run("INSERT INTO messages (at, peer, dir, body, state) VALUES (1,'+15550000001','in','hi','read')", &[]);
+        }
+        let inbox = Inbox::at(path);
+        assert_eq!(inbox.sender(1), None);
+        let m = inbox.add_from("+15550000001,+15550000002", "hello", "new", "+15550000002");
+        assert_eq!(inbox.sender(m).as_deref(), Some("+15550000002"));
+        let p = inbox.add("+15550000001,+15550000002", "in", "[MMS - not downloaded]", "new");
+        assert_eq!(inbox.sender(p), None);
+        inbox.set_sender(p, "+15550000001");
+        assert_eq!(inbox.sender(p).as_deref(), Some("+15550000001"));
+        // opened again: the column is there once
+        drop(inbox);
+        let again = Inbox::at(path);
+        assert_eq!(again.sender(m).as_deref(), Some("+15550000002"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn gsm7_roundtrip() {
