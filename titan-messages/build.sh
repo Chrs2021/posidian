@@ -18,8 +18,9 @@ export CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_RUSTFLAGS="-C link-arg=--sysroot=$
 cd /workspace/userspace/titan-messages
 T=aarch64-unknown-linux-gnu
 cargo test --release --target $T --no-run 2>&1 | tail -40
-# newer cargo puts test binaries in build/<crate>/<hash>/out/, older in deps/
-BIN=$(ls -t target/$T/release/deps/titan_messages-* target/$T/release/build/*/*/out/titan_messages-* 2>/dev/null | grep -v '\.d$' | sed -n 1p)
+# newer cargo puts test binaries in build/<crate>/<hash>/out/, older in deps/ (either may match
+# nothing: || true, or pipefail ends the script)
+BIN=$(ls -t target/$T/release/deps/titan_messages-* target/$T/release/build/*/*/out/titan_messages-* 2>/dev/null | grep -v '\.d$' | sed -n 1p || true)
 cp "$BIN" $C/tmp/titan-messages-test
 chroot $C /tmp/titan-messages-test 2>&1 | tail -14
 cargo build --release --target $T 2>&1 | tail -40

@@ -19,7 +19,7 @@ export CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_RUSTFLAGS="-C link-arg=--sysroot=$
 cd /workspace/userspace/titan-maze
 T=aarch64-unknown-linux-gnu
 cargo test --release --target $T --no-run 2>&1 | tail -40
-BIN=$(ls -t target/$T/release/deps/titan_maze-* target/$T/release/build/*/*/out/titan_maze-* 2>/dev/null | grep -v '\.d$' | sed -n 1p)
+BIN=$(ls -t target/$T/release/deps/titan_maze-* target/$T/release/build/*/*/out/titan_maze-* 2>/dev/null | grep -v '\.d$' | sed -n 1p || true)
 cp "$BIN" $C/tmp/titan-maze-test-bin
 chroot $C /usr/bin/env /tmp/titan-maze-test-bin 2>&1 | tail -14
 cargo build --release --target $T 2>&1 | tail -40

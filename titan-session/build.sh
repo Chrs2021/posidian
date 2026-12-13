@@ -15,7 +15,7 @@ export CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_RUSTFLAGS="-C link-arg=--sysroot=$
 cd /workspace/userspace/titan-session
 T=aarch64-unknown-linux-gnu
 cargo test --release --target $T --no-run 2>&1 | tail -40
-BIN=$(ls -t target/$T/release/deps/titan_session-* target/$T/release/build/*/*/out/titan_session-* 2>/dev/null | grep -v '\.d$' | sed -n 1p)
+BIN=$(ls -t target/$T/release/deps/titan_session-* target/$T/release/build/*/*/out/titan_session-* 2>/dev/null | grep -v '\.d$' | sed -n 1p || true)
 cp "$BIN" $C/tmp/titan-session-test
 chroot $C /tmp/titan-session-test 2>&1 | tail -14
 IN

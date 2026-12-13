@@ -19,7 +19,7 @@ export CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_RUSTFLAGS="-C link-arg=--sysroot=$
 cd /workspace/userspace/titan-shell
 T=aarch64-unknown-linux-gnu
 cargo test --release --target $T --no-run 2>&1 | tail -40
-BIN=$(ls -t target/$T/release/deps/titan_shell-* target/$T/release/build/*/*/out/titan_shell-* 2>/dev/null | grep -v '\.d$' | sed -n 1p)
+BIN=$(ls -t target/$T/release/deps/titan_shell-* target/$T/release/build/*/*/out/titan_shell-* 2>/dev/null | grep -v '\.d$' | sed -n 1p || true)
 cp "$BIN" $C/tmp/titan-shell-test-bin
 chroot $C /usr/bin/env LD_LIBRARY_PATH=/tmp/tc/lib /tmp/titan-shell-test-bin 2>&1 | tail -14
 cargo build --release --target $T 2>&1 | tail -40
