@@ -1,6 +1,6 @@
-# pOSidian community release 1: release notes
+# pOSidian community release 2: release notes
 
-Released 2026-12-06. For the Unihertz Titan Pocket (MT6771, 6 GB, 128 GB). Debian 13 (trixie,
+Released 2026-12-12. For the Unihertz Titan Pocket (MT6771, 6 GB, 128 GB). Debian 13 (trixie,
 arm64), Linux 6.12.118 with our drivers, our own compositor and apps. Installed beside Android:
 Android's system stays, and pOSidian lives on its own partition ([install.md](install.md)).
 
@@ -13,6 +13,19 @@ Android's system stays, and pOSidian lives on its own partition ([install.md](in
 
 Everything below was measured on one Titan Pocket on one carrier. "Untested" means built but
 not yet tried on the real thing.
+
+## Changes since release 1
+
+- Group texts and picture messages (MMS) work while the phone is on Wi-Fi: MMS brings mobile data
+  up for itself when it isn't, and no longer goes out on the voice (IMS) connection, which has no
+  way to the carrier's MMS server. Mobile data must be on in Phone settings.
+- Messages names who wrote each message in a group conversation, by contact name where the number
+  is a contact. Group messages received before this release have no sender stored.
+- Messages has the same look as the other apps (the water frame, panels and buttons).
+- USB-C is dual role with USB Power Delivery: the phone can be a USB host. Tested with two hubs
+  (USB Ethernet and a radio enumerate): one with its own charger, which charges the phone, and one
+  without, which the phone powers (5 V, up to 1.3 A). A powered hub is now detected, and the port
+  no longer stops responding after an interrupted suspend.
 
 ## What's in it
 
@@ -99,6 +112,8 @@ not yet tried on the real thing.
 - Charging is not characterized beyond the limit and the full-charge reading.
 - Video: no HEVC or interlaced decode.
 - Bluetooth headset calls (HFP) are built but untested with a headset.
+- USB-C with a Mac plugged in after boot: the Mac's power offer comes later than the phone waits,
+  so the port resets twice (power drops for about 2 s) and then charges at 3 A without USB PD.
 - Music and Google accounts need API keys of your own ([your-own-keys.md](your-own-keys.md)).
 - The installer ran from start to finish on one phone; its stock backup (boot ROM mode) and the
   end of its uninstall step (back to Android) haven't run on a phone yet.

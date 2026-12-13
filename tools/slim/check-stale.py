@@ -50,7 +50,10 @@ for ct in sorted(glob.glob(os.path.join(ROOT, "userspace", "titan-*", "Cargo.tom
         outs = [p for p in outs if os.path.isfile(p)]
         if not outs:
             continue
-        built = max(os.path.getmtime(p) for p in outs)
+        # build-slim.sh takes the Debian 13 build where there is one, so that one is judged
+        # (a newer Debian 12 build hid a stale out/deb13/titan-dialer, 2026-12-12)
+        deb13 = os.path.join(ROOT, "out", "deb13", n)
+        built = os.path.getmtime(deb13) if deb13 in outs else max(os.path.getmtime(p) for p in outs)
         seen = set()
         deps(d, seen)
         src = max(newest(x) for x in seen)
