@@ -10,7 +10,7 @@ cat > "$ROOT/out/.titan-maze-build.sh" <<'IN'
 set -euo pipefail
 . $HOME/.cargo/env
 C=/tmp/debian-rootfs
-which pkg-config >/dev/null || apt-get install -y -qq pkg-config >/dev/null
+which pkg-config >/dev/null || DEBIAN_FRONTEND=noninteractive apt-get install -y -qq pkg-config >/dev/null
 export PKG_CONFIG_SYSROOT_DIR=$C
 export PKG_CONFIG_LIBDIR=$C/usr/lib/aarch64-linux-gnu/pkgconfig:$C/usr/share/pkgconfig:$C/usr/lib/pkgconfig
 export PKG_CONFIG_ALLOW_CROSS=1
@@ -19,7 +19,7 @@ export CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_RUSTFLAGS="-C link-arg=--sysroot=$
 cd /workspace/userspace/titan-maze
 T=aarch64-unknown-linux-gnu
 cargo test --release --target $T --no-run 2>&1 | tail -40
-BIN=$(ls -t target/$T/release/deps/titan_maze-* | grep -v '\.d$' | sed -n 1p)
+BIN=$(ls -t target/$T/release/deps/titan_maze-* target/$T/release/build/*/*/out/titan_maze-* 2>/dev/null | grep -v '\.d$' | sed -n 1p)
 cp "$BIN" $C/tmp/titan-maze-test-bin
 chroot $C /usr/bin/env /tmp/titan-maze-test-bin 2>&1 | tail -14
 cargo build --release --target $T 2>&1 | tail -40

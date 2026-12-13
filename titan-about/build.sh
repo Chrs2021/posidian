@@ -16,7 +16,7 @@ LLD="-C link-arg=-fuse-ld=lld -C link-arg=-B$(rustc --print sysroot)/lib/rustlib
 if [ "${SUITE:-trixie}" = bookworm ]; then C=/tmp/debian-rootfs; TD=target; OUT=/workspace/out; LLD=; fi
 mkdir -p $OUT
 export CARGO_TARGET_DIR=$TD
-which pkg-config >/dev/null || apt-get install -y -qq pkg-config >/dev/null
+which pkg-config >/dev/null || DEBIAN_FRONTEND=noninteractive apt-get install -y -qq pkg-config >/dev/null
 export PKG_CONFIG_SYSROOT_DIR=$C
 export PKG_CONFIG_LIBDIR=$C/usr/lib/aarch64-linux-gnu/pkgconfig:$C/usr/share/pkgconfig:$C/usr/lib/pkgconfig
 export PKG_CONFIG_ALLOW_CROSS=1

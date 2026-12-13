@@ -10,7 +10,7 @@ cat > "$ROOT/out/.titan-contacts-build.sh" <<'IN'
 set -euo pipefail
 . $HOME/.cargo/env
 C=/tmp/debian-rootfs
-which pkg-config >/dev/null || apt-get install -y -qq pkg-config >/dev/null
+which pkg-config >/dev/null || DEBIAN_FRONTEND=noninteractive apt-get install -y -qq pkg-config >/dev/null
 export PKG_CONFIG_SYSROOT_DIR=$C
 export PKG_CONFIG_LIBDIR=$C/usr/lib/aarch64-linux-gnu/pkgconfig:$C/usr/share/pkgconfig:$C/usr/lib/pkgconfig
 export PKG_CONFIG_ALLOW_CROSS=1

@@ -15,7 +15,7 @@ export CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_RUSTFLAGS="-C link-arg=--sysroot=$
 cd /workspace/userspace/titan-sensord
 T=aarch64-unknown-linux-gnu
 cargo test --release --target $T --no-run 2>&1 | tail -40
-BIN=$(ls -t target/$T/release/deps/titan_sensors-* | grep -v '\.d$' | sed -n 1p)
+BIN=$(ls -t target/$T/release/deps/titan_sensors-* target/$T/release/build/*/*/out/titan_sensors-* 2>/dev/null | grep -v '\.d$' | sed -n 1p)
 cp "$BIN" $C/tmp/titan-sensord-test
 chroot $C /tmp/titan-sensord-test 2>&1 | tail -14
 cargo build --release --target $T 2>&1 | tail -40
